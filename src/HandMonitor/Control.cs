@@ -17,6 +17,7 @@ sealed record ControlPlan(string Id, string Side, string Kind, DateTimeOffset Ex
 static class ControlRules
 {
     public const int PositionTolerance = 5;
+    public const int TargetTolerance = 20;
 
     public static ControlPlan Prepare(ControlRequest request, ControlSnapshot snapshot)
     {
@@ -524,14 +525,15 @@ sealed class ManualControl
                 await AuditAsync(new { phase = "write-verified", at = DateTimeOffset.UtcNow, plan.Id, write.Address, current });
             }
             var deviations = current.Angles.Select((value, index) => value - plan.ExpectedAngles[index]).ToArray();
-            var reached = deviations.All(value => Math.Abs(value) <= ControlRules.PositionTolerance);
-            var differences = string.Join("；", Enumerable.Range(0, 6).Where(channel => Math.Abs(deviations[channel]) > ControlRules.PositionTolerance)
+            var targetTolerance = ControlRules.TargetTolerance;
+            var reached = deviations.All(value => Math.Abs(value) <= targetTolerance);
+            var differences = string.Join("；", Enumerable.Range(0, 6).Where(channel => Math.Abs(deviations[channel]) > targetTolerance)
                 .Select(channel => $"CH{channel} 目标={plan.ExpectedAngles[channel]}，实际={current.Angles[channel]}，差值={deviations[channel]}"));
             var message = !settled ? $"命令已写入，观察结束时反馈仍有变化；{differences}。仅记录，不因位置变化中止任务" :
-                reached ? "命令已写入，当前反馈已到目标；不是机械安全保证" :
-                $"命令已写入，实际与目标有偏差：{differences}。仅记录，不因位置偏差中止任务";
-            await AuditAsync(new { phase = "verified", at = DateTimeOffset.UtcNow, plan.Id, plan.Side, current, reached, settled, deviations });
-            return new { ok = true, plan.Id, plan.Side, angles = current.Angles, reached, settled, deviations, message };
+                reached ? $"命令已写入，当前反馈在 ±{targetTolerance} 点到位容差内；不是机械安全保证" :
+                $"命令已写入，实际与目标的偏差超过 ±{targetTolerance} 点：{differences}。仅记录，不因位置偏差中止任务";
+            await AuditAsync(new { phase = "verified", at = DateTimeOffset.UtcNow, plan.Id, plan.Side, current, reached, settled, deviations, targetTolerance });
+            return new { ok = true, plan.Id, plan.Side, angles = current.Angles, reached, settled, deviations, targetTolerance, message };
         }
         catch (Exception exception)
         {
@@ -580,7 +582,8 @@ sealed class ManualControl
             var second = await control.PreviewAsync(new("left", "angle", 0, 550));
             device.MoveOtherChannel = true;
             var moved = JsonSerializer.SerializeToElement(await control.ExecuteAsync(new(second.Id, true)));
-            if (control.blocked is not null || moved.GetProperty("reached").GetBoolean()) throw new Exception("Other-channel offset locked or hidden");
+            if (control.blocked is not null || !moved.GetProperty("reached").GetBoolean() || moved.GetProperty("deviations")[2].GetInt32() != 20)
+                throw new Exception("Within-tolerance other-channel offset locked, warned or hidden");
             var brokenWrite = await control.PreviewAsync(new("left", "angle", 0, 560));
             device.FailOnAddress = 1486;
             try { await control.ExecuteAsync(new(brokenWrite.Id, true)); throw new Exception("Write failure accepted"); }
@@ -722,25 +725,29 @@ sealed class ManualControl
                 if (stalledDevice.AngleWrites != 1) throw new Exception("Observation caused extra writes");
             }
             Console.WriteLine("PASS: slow motion waits; observation timeout reports unsettled without lock/retry; device faults still lock.");
-            foreach (var scenario in new[] { (Channel: 4, Target: 422, Offset: 7), (Channel: 5, Target: 885, Offset: -13) })
+            foreach (var scenario in new[] { (Channel: 4, Target: 422, Offset: 7), (Channel: 5, Target: 885, Offset: -13),
+                (Channel: 5, Target: 987, Offset: -14), (Channel: 4, Target: 422, Offset: 20), (Channel: 4, Target: 422, Offset: -20),
+                (Channel: 4, Target: 422, Offset: 21), (Channel: 4, Target: 422, Offset: -21), (Channel: 4, Target: 422, Offset: 66) })
             {
                 var offsetDevice = new FakeControlDevice { TargetFeedbackOffset = scenario.Offset };
                 offsetDevice.SetAngles([998, 998, 998, 1000, 56, 957]);
-                var offsetDirectory = Path.Combine(directory, "offset-" + scenario.Channel);
+                var offsetDirectory = Path.Combine(directory, $"offset-{scenario.Channel}-{scenario.Offset}");
                 var offsetControl = new ManualControl(offsetDirectory, _ => offsetDevice);
                 var offsetPlan = await offsetControl.PreviewAsync(new("right", "single", scenario.Channel, scenario.Target));
                 var offsetResult = JsonSerializer.SerializeToElement(await offsetControl.ExecuteAsync(new(offsetPlan.Id, true)));
                 var actualAngle = offsetDevice.Snapshot().Angles[scenario.Channel];
+                var expectedReached = Math.Abs(scenario.Offset) <= 20;
                 if (offsetDevice.AngleWrites != 1 || actualAngle != scenario.Target + scenario.Offset ||
-                    offsetControl.blocked is not null || offsetResult.GetProperty("reached").GetBoolean() ||
+                    offsetControl.blocked is not null || offsetResult.GetProperty("reached").GetBoolean() != expectedReached ||
+                    offsetResult.GetProperty("targetTolerance").GetInt32() != 20 || !offsetResult.GetProperty("settled").GetBoolean() ||
                     offsetResult.GetProperty("deviations")[scenario.Channel].GetInt32() != scenario.Offset ||
-                    !offsetResult.GetProperty("message").GetString()!.Contains($"实际={actualAngle}") ||
+                    (!expectedReached && !offsetResult.GetProperty("message").GetString()!.Contains($"实际={actualAngle}")) ||
                     new ManualControl(offsetDirectory, _ => offsetDevice).blocked is not null)
-                    throw new Exception("Stable thumb offset was locked, retried or reported as reached");
+                    throw new Exception("Target tolerance classification, raw deviation or nonblocking result incorrect");
                 _ = await offsetControl.PreviewAsync(new("right", "single", scenario.Channel, scenario.Target));
                 if (offsetDevice.AngleWrites != 1) throw new Exception("Next preview resent the target");
             }
-            Console.WriteLine("PASS: CH4 422->429 and CH5 885->872 stable offsets report not-reached without lock or retry; next preview permitted.");
+            Console.WriteLine("PASS: offsets 7, -13, -14 and +/-20 accepted; +/-21 and 66 warn without lock/retry; raw deviations retained.");
             foreach (var target in new[] { 0, 1000 })
             {
                 var outsideDevice = new FakeControlDevice { TargetFeedbackOffset = target == 0 ? -1 : 1 };
