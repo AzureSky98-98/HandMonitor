@@ -1,6 +1,6 @@
 {
   "storeId": "f021a2b8b0fb4657a1c798e0b2bbee80",
-  "revision": 8,
+  "revision": 9,
   "gestures": {
     "schema": "rh56-gestures",
     "version": 1,
@@ -3136,6 +3136,25 @@
           }
         ],
         "mode": "parallel"
+      },
+      {
+        "id": "51d77298a5901d2ed16cdb8830af29eb",
+        "name": "\u6A21\u62DF\u634F\u4F4F\u7269\u4F53",
+        "mode": "parallel",
+        "nodes": [
+          {
+            "id": "bd3a4d8b6017d68b284d77760ac8fd28",
+            "kind": "gesture",
+            "gestureId": "61e601b55bfe4280ea71256b191d14a3",
+            "side": "right"
+          },
+          {
+            "id": "13f66c0e44a2b87fa8b0f20854bc2167",
+            "kind": "gesture",
+            "gestureId": "ca6add73bc41ec2cbaf6036f0325c22a",
+            "side": "right"
+          }
+        ]
       }
     ]
   },

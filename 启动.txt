@@ -1,7 +1,19 @@
-双击 start.cmd，或在仓库根目录运行：
+新电脑完整配置（笔记本直连 / 机器人 Wi-Fi）：docs/new-computer.md。
+Windows：双击 start.cmd，或在仓库根目录运行：
 dotnet run --project .\src\HandMonitor\HandMonitor.csproj --configuration Release --no-launch-profile
+
+Ubuntu：安装 .NET 10 SDK 后，在仓库根目录运行：
+bash ./start.sh --self-test
+bash ./start.sh
+换端口：bash ./start.sh 8766
+切系统前请保留整个工作目录及 data、logs；Ubuntu 重新选择网卡，不沿用 Windows 网卡 GUID。
+完整安装、迁移与网络配置见 docs/ubuntu.md。
+
+机器人 Wi-Fi + SSH 隧道：首次按 docs/new-computer.md 配置公钥；以后先双击 tunnel.cmd，再双击 start.cmd。
+已有隧道窗口运行时不必重复启动；start.cmd 只启动服务，不会自动建立 SSH 隧道。
+连接页选择本机回环 127.0.0.1；左手端口 16000、右手 16001，Unit ID 均为 255。隧道需保持运行，密码不存入网页。
 
 打开 http://127.0.0.1:8765/#connections
 局域网其他设备：打开启动窗口列出的 LAN 地址（电脑的局域网 IP:8765）。
-若无法访问，请在 Windows 防火墙中允许服务在可信专用网络通信；当前无账号认证，仅限可信网络。
+若无法访问，请检查系统防火墙并仅允许可信网络访问；当前无账号认证，仅限可信网络。
 新机器安装、网卡设置与连接排查请看根目录 README.md。

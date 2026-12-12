@@ -165,6 +165,11 @@
       <div id="task-empty" class="empty"><i data-lucide="list-ordered"></i><span>暂无任务节点</span></div>
       <div class="task-runbar"><button id="task-run" class="primary" disabled><i data-lucide="play"></i>执行任务</button><button id="task-stop" disabled><i data-lucide="square"></i>停止后续任务</button><span id="task-progress">0 / 0</span><progress id="task-progress-bar" max="1" value="0" aria-label="任务完成进度"></progress></div>
       <p id="task-message" class="control-message" role="status">尚未执行任务</p>
+      <section class="run-history" aria-labelledby="run-history-heading">
+        <div class="section-heading"><h3 id="run-history-heading">运行档案</h3><button id="run-history-refresh" class="icon-button" title="刷新运行档案" aria-label="刷新运行档案"><i data-lucide="refresh-cw"></i></button></div>
+        <p id="run-history-message" class="gesture-meta" role="status">暂无运行档案</p>
+        <div class="records-scroll"><table><thead><tr><th>开始时间</th><th>任务</th><th>状态</th><th>下载</th></tr></thead><tbody id="run-history-body"></tbody></table></div>
+      </section>
     </section>
     <section id="connections-panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
       <div class="section-heading"><h2>灵巧手连接</h2><button id="connection-reload" class="icon-button" title="重新读取已保存配置和网卡" aria-label="重新读取已保存配置和网卡"><i data-lucide="refresh-cw"></i></button></div>

@@ -15,20 +15,25 @@ sealed record ConnectionSettings(string SourceAddress, string AdapterId, HandEnd
 
     public void Validate()
     {
-        static void CheckAddress(string address)
+        static void CheckAddress(string address, bool allowLoopback)
         {
             if (!IPAddress.TryParse(address, out var parsed) || parsed.AddressFamily != AddressFamily.InterNetwork ||
-                parsed.ToString() != address || IPAddress.IsLoopback(parsed) || parsed.GetAddressBytes()[0] is 0 or >= 224 ||
+                parsed.ToString() != address || (IPAddress.IsLoopback(parsed) && (!allowLoopback || !parsed.Equals(IPAddress.Loopback))) || parsed.GetAddressBytes()[0] is 0 or >= 224 ||
                 parsed.GetAddressBytes()[3] == 255)
                 throw new InvalidOperationException("需要有效的单播 IPv4 地址");
         }
-        CheckAddress(SourceAddress);
+        var loopback = SourceAddress == "127.0.0.1";
+        CheckAddress(SourceAddress, loopback);
         if (AdapterId is null || AdapterId.Length > 200 || Left is null || Right is null)
             throw new InvalidOperationException("连接配置不完整");
+        if (loopback && AdapterId.Length != 0)
+            throw new InvalidOperationException("本机回环连接不能绑定物理网卡");
         foreach (var endpoint in new[] { Left, Right })
         {
-            CheckAddress(endpoint.Address);
-            if (endpoint.Port is < 1 or > 65535 || endpoint.UnitId == 0 || endpoint.Address == SourceAddress)
+            CheckAddress(endpoint.Address, loopback);
+            if (loopback && endpoint.Address != "127.0.0.1")
+                throw new InvalidOperationException("本机回环连接的左右手目标必须均为 127.0.0.1");
+            if (endpoint.Port is < 1 or > 65535 || endpoint.UnitId == 0 || (!loopback && endpoint.Address == SourceAddress))
                 throw new InvalidOperationException("端口须为 1–65535，Unit ID 须为 1–255，设备 IP 不能等于电脑 IP");
         }
         if (Left.Enabled && Right.Enabled && Left.Address == Right.Address && Left.Port == Right.Port && Left.UnitId == Right.UnitId)
@@ -82,6 +87,8 @@ sealed class ConnectionStore
             .Select(address => (object)new { id = adapter.Id, name = adapter.Name, description = adapter.Description,
                 address = address.Address.ToString(), mask = address.IPv4Mask.ToString(),
                 up = adapter.OperationalStatus == OperationalStatus.Up }))
+        .Append(new { id = "", name = "本机回环（SSH 隧道）", description = "本机 TCP 转发",
+            address = "127.0.0.1", mask = "255.0.0.0", up = true })
         .ToArray();
 
     public static async Task<object> DiagnoseAsync(ConnectionSettings settings, string side, CancellationToken cancellation)
@@ -119,12 +126,30 @@ sealed class ConnectionStore
                 catch (InvalidOperationException) { }
             }
             if (store.Current != settings) throw new Exception("Invalid save mutated configuration");
+            var tunnel = new ConnectionSettings("127.0.0.1", "",
+                new(true, "127.0.0.1", 16000), new(true, "127.0.0.1", 16001));
+            store.Save(tunnel);
+            if (new ConnectionStore(directory).Current != tunnel) throw new Exception("Loopback configuration roundtrip failed");
+            foreach (var invalid in new[] { tunnel with { AdapterId = "physical-adapter" },
+                tunnel with { SourceAddress = "127.0.0.2" }, tunnel with { SourceAddress = "192.168.123.100" },
+                tunnel with { Left = new(true, "192.168.123.210") }, tunnel with { Right = tunnel.Left },
+                tunnel with { Left = new(true, "127.0.0.2", 16000) }, tunnel with { Left = new(true, "127.0.0.1", 0) },
+                tunnel with { Right = new(true, "127.0.0.1", 16001, 0) } })
+            {
+                try { store.Save(invalid); throw new Exception("Invalid loopback configuration saved"); }
+                catch (InvalidOperationException) { }
+            }
+            if (store.Current != tunnel) throw new Exception("Invalid loopback save mutated configuration");
+            var adapters = JsonSerializer.SerializeToElement(Adapters(), options);
+            if (!adapters.EnumerateArray().Any(adapter => adapter.GetProperty("address").GetString() == "127.0.0.1" &&
+                adapter.GetProperty("id").GetString() == "" && adapter.GetProperty("up").GetBoolean()))
+                throw new Exception("Loopback adapter missing");
             File.WriteAllText(Path.Combine(directory, "connections.local.json"), "broken");
             var broken = new ConnectionStore(directory);
             if (broken.LoadError is null || broken.Current.Left.Enabled || broken.Current.Right.Enabled) throw new Exception("Broken config did not disable connections");
             broken.Save(settings);
             if (Directory.GetFiles(directory, "*.invalid-*").Length != 1) throw new Exception("Broken config not backed up");
-            Console.WriteLine("PASS: connection settings validation, persistence, disabled hand, corrupt configuration backup. No network accessed.");
+            Console.WriteLine("PASS: direct/loopback connection validation, adapter entry, persistence, disabled hand, corrupt configuration backup. No network accessed.");
         }
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }

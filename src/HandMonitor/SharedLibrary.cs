@@ -157,9 +157,15 @@ sealed class SharedLibrary
                     if (node.GetProperty("kind").GetString() == "gesture")
                     {
                         if (node.GetProperty("gestureId").GetString() is not { Length: > 0 and <= 80 }) throw new InvalidOperationException("手势引用无效");
+                        foreach (var field in new[] { "speed", "force" })
+                            if (node.TryGetProperty(field, out var setting) && (!setting.TryGetInt32(out var value) ||
+                                (field == "speed" ? value is < 10 or > 100 : value is < 50 or > 1000)))
+                                throw new InvalidOperationException("节点参数范围：速度 10–100，力限标度 50–1000");
                     }
                     else if (node.GetProperty("kind").GetString() != "wait" || !node.GetProperty("seconds").TryGetDouble(out var seconds) ||
                         !double.IsFinite(seconds) || seconds is < 0.1 or > 300) throw new InvalidOperationException("等待节点无效");
+                    if (node.TryGetProperty("note", out var note) && note.GetString() is not { Length: <= 300 })
+                        throw new InvalidOperationException("节点备注不能超过 300 字");
                 }
             }
         }
@@ -178,6 +184,13 @@ sealed class SharedLibrary
             var tasks = JsonSerializer.SerializeToElement(new { version = 1, tasks = new[] { new { id = "task", name = "Task", nodes = new[] { new { id = "node", kind = "gesture", gestureId = "pose" } } } } });
             var migration = new LibraryMigration(Guid.NewGuid().ToString("N"), gestures, tasks);
             var migrated = store.Migrate(migration);
+            var configured = JsonNode.Parse(tasks.GetRawText())!;
+            configured["tasks"]![0]!["nodes"]![0]!["speed"] = 30;
+            configured["tasks"]![0]!["nodes"]![0]!["force"] = 600;
+            Validate("tasks", JsonSerializer.SerializeToElement(configured));
+            configured["tasks"]![0]!["nodes"]![0]!["force"] = 1001;
+            try { Validate("tasks", JsonSerializer.SerializeToElement(configured)); throw new Exception("Invalid node force accepted"); }
+            catch (InvalidOperationException) { }
             if (migrated.Revision != 1 || store.Migrate(migration).Revision != 1 || new SharedLibrary(directory).Read().StoreId != initial.StoreId)
                 throw new Exception("Library persistence or migration retry failed");
             try { store.Save(new(0, "tasks", tasks)); throw new Exception("Stale write accepted"); } catch (LibraryConflictException) { }

@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.Text.Json;
 
 sealed record ControlRequest(string Side, string Kind, int Channel = 0, int Target = 0,
-    int Speed = 50, int Force = 700, int[]? Angles = null);
+    int Speed = 50, int Force = 700, int[]? Angles = null, string? RunId = null, string? NodeId = null);
 sealed record ControlSnapshot(int[] Angles, int[] Forces, int[] Speeds, int[] Limits,
     int[] Faults, int[] Temperatures, int[]? Targets = null, int[]? Currents = null);
 sealed record RegisterWrite(ushort Address, ushort[] Values)
@@ -12,7 +12,7 @@ sealed record RegisterWrite(ushort Address, ushort[] Values)
     public string PduHex => Convert.ToHexString(ControlRules.Encode(this));
 }
 sealed record ControlPlan(string Id, string Side, string Kind, DateTimeOffset ExpiresAt,
-    ControlSnapshot Before, RegisterWrite[] Writes, int[] ExpectedAngles);
+    ControlSnapshot Before, RegisterWrite[] Writes, int[] ExpectedAngles, string? RunId = null, string? NodeId = null);
 
 static class ControlRules
 {
@@ -61,7 +61,7 @@ static class ControlRules
         }
         else throw new InvalidOperationException("未知控制操作");
         return new(Guid.NewGuid().ToString("N"), request.Side, request.Kind,
-            DateTimeOffset.UtcNow.AddSeconds(15), snapshot, writes, expected);
+            DateTimeOffset.UtcNow.AddSeconds(15), snapshot, writes, expected, request.RunId, request.NodeId);
     }
 
     public static void ValidateFeedback(ControlSnapshot snapshot)
@@ -209,6 +209,7 @@ sealed class ManualControl
     private readonly string logPath;
     private readonly TimeSpan verificationDelay;
     private readonly Action<string, ControlSnapshot> publishSnapshot;
+    private readonly RunArchive? archive;
     private ControlIncident? incident => incidents.Values.OrderBy(item => item.At).FirstOrDefault();
     private string? blocked => incident is { } currentIncident ? LockMessage(currentIncident.Reason) : null;
     private bool handsBusy => handOperations.Values.Any(gate => gate.CurrentCount == 0);
@@ -216,8 +217,9 @@ sealed class ManualControl
     private static readonly JsonSerializerOptions logOptions = new() { PropertyNameCaseInsensitive = true };
 
     public ManualControl(string directory, Func<string, IControlDevice>? factory = null,
-        Action<string, ControlSnapshot>? observer = null, TimeSpan? observationDelay = null)
+        Action<string, ControlSnapshot>? observer = null, TimeSpan? observationDelay = null, RunArchive? archive = null)
     {
+        this.archive = archive;
         logPath = Path.Combine(directory, "control.jsonl");
         createDevice = factory ?? (side => new HandConnection(ConnectionSettings.Default, side));
         verificationDelay = observationDelay ?? (factory is null ? TimeSpan.FromMilliseconds(250) : TimeSpan.Zero);
@@ -427,6 +429,7 @@ sealed class ManualControl
 
     public async Task<ControlPlan> PreviewAsync(ControlRequest request)
     {
+        archive?.Verify(request);
         if (request.Side is not ("left" or "right")) throw new InvalidOperationException("未知手部");
         if (blocked is not null) throw new InvalidOperationException(blocked);
         var reservation = await ReserveHandAsync(request.Side);
@@ -437,7 +440,9 @@ sealed class ManualControl
             using var device = createDevice(request.Side);
             var snapshot = await Task.Run(device.Snapshot);
             publishSnapshot(request.Side, snapshot);
+            archive?.Append(request.RunId, new { source = "server", kind = "preview-sample", at = DateTimeOffset.UtcNow, request.NodeId, request.Side, snapshot });
             var plan = ControlRules.Prepare(request, snapshot);
+            archive?.Append(plan.RunId, new { source = "server", kind = "preview", at = DateTimeOffset.UtcNow, plan.NodeId, plan });
             foreach (var previous in plans.Values.Where(item => item.Side == request.Side || item.ExpiresAt < DateTimeOffset.UtcNow))
                 plans.TryRemove(previous.Id, out _);
             plans[plan.Id] = plan;
@@ -463,6 +468,7 @@ sealed class ManualControl
         var settled = true;
         try
         {
+            archive?.EnsureOpen(plan.RunId);
             if (plan.ExpiresAt < DateTimeOffset.UtcNow) throw new InvalidOperationException("等待后预览已过期");
             using var device = createDevice(plan.Side);
             current = await Task.Run(device.Snapshot);
@@ -470,9 +476,10 @@ sealed class ManualControl
             publishSnapshot(plan.Side, current);
             ControlRules.CheckUnchanged(plan, current);
             if (plan.ExpiresAt < DateTimeOffset.UtcNow) throw new InvalidOperationException("复核后预览已过期");
-            await AuditAsync(new { phase = "intent", at = DateTimeOffset.UtcNow, plan });
+            await AuditAsync(new { phase = "intent", at = DateTimeOffset.UtcNow, plan }, plan);
             foreach (var write in plan.Writes)
             {
+                archive?.EnsureOpen(plan.RunId);
                 if (blocked is not null) throw new InvalidOperationException("另一控制操作出现异常，停止后续写入：" + blocked);
                 if (write.Address == 1486)
                 {
@@ -488,7 +495,7 @@ sealed class ManualControl
                 }
                 if (write.Address == 1498 && current.Forces.Where((force, index) => Math.Abs(force) + 20 > write.Values[index]).Any())
                     throw new InvalidOperationException("速度设置后受力已变化，停止后续力限设置");
-                await AuditAsync(new { phase = "write-intent", at = DateTimeOffset.UtcNow, plan.Id, write });
+                await AuditAsync(new { phase = "write-intent", at = DateTimeOffset.UtcNow, plan.Id, write }, plan);
                 if (blocked is not null) throw new InvalidOperationException("另一控制操作出现异常，未发送本次写入：" + blocked);
                 activeWrite = write;
                 attempted = true;
@@ -511,9 +518,12 @@ sealed class ManualControl
                     current = await Task.Run(device.Snapshot);
                     lastReadAt = DateTimeOffset.UtcNow;
                     publishSnapshot(plan.Side, current);
+                    archive?.Append(plan.RunId, new { source = "server", kind = "sample", at = lastReadAt, plan.NodeId, plan.Id, plan.Side, snapshot = current });
                     ControlRules.ValidateFeedback(current);
                     if (current.Forces.Where((force, index) => Math.Abs(force) > current.Limits[index]).Any())
-                        throw new InvalidOperationException("实际受力超过当前力限标度，停止后续写入");
+                        throw new InvalidOperationException("实际受力超过当前力限标度，停止后续写入：" + string.Join("；",
+                            Enumerable.Range(0, 6).Where(index => Math.Abs(current.Forces[index]) > current.Limits[index])
+                                .Select(index => $"CH{index} 实际={current.Forces[index]}，力限={current.Limits[index]}")));
                     observedAngles.Enqueue(current.Angles.ToArray());
                     if (observedAngles.Count > 8) observedAngles.Dequeue();
                     if (sample >= 7 && write.Address == 1486 &&
@@ -522,7 +532,7 @@ sealed class ManualControl
                         break;
                 }
                 if (write.Address == 1486) settled = ControlRules.IsSettled(observedAngles);
-                await AuditAsync(new { phase = "write-verified", at = DateTimeOffset.UtcNow, plan.Id, write.Address, current });
+                await AuditAsync(new { phase = "write-verified", at = DateTimeOffset.UtcNow, plan.Id, write.Address, current }, plan);
             }
             var deviations = current.Angles.Select((value, index) => value - plan.ExpectedAngles[index]).ToArray();
             var targetTolerance = ControlRules.TargetTolerance;
@@ -532,7 +542,7 @@ sealed class ManualControl
             var message = !settled ? $"命令已写入，观察结束时反馈仍有变化；{differences}。仅记录，不因位置变化中止任务" :
                 reached ? $"命令已写入，当前反馈在 ±{targetTolerance} 点到位容差内；不是机械安全保证" :
                 $"命令已写入，实际与目标的偏差超过 ±{targetTolerance} 点：{differences}。仅记录，不因位置偏差中止任务";
-            await AuditAsync(new { phase = "verified", at = DateTimeOffset.UtcNow, plan.Id, plan.Side, current, reached, settled, deviations, targetTolerance });
+            await AuditAsync(new { phase = "verified", at = DateTimeOffset.UtcNow, plan.Id, plan.Side, current, reached, settled, deviations, targetTolerance }, plan);
             return new { ok = true, plan.Id, plan.Side, angles = current.Angles, reached, settled, deviations, targetTolerance, message };
         }
         catch (Exception exception)
@@ -544,20 +554,21 @@ sealed class ManualControl
             }
             try { await AuditAsync(new { phase = "failed", at = DateTimeOffset.UtcNow, plan.Id, plan.Side, mayHaveWritten = attempted,
                 write = activeWrite, before = plan.Before, expectedAngles = plan.ExpectedAngles, lastRead = current, lastReadAt,
-                error = exception.GetBaseException().Message }); }
+                error = exception.GetBaseException().Message }, plan); }
             catch { }
             throw new ControlExecutionException(exception.GetBaseException().Message, attempted, exception);
         }
         finally { handLock.Release(); reservation.Release(); }
     }
 
-    private async Task AuditAsync(object record)
+    private async Task AuditAsync(object record, ControlPlan? plan = null)
     {
         await journal.WaitAsync();
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
             await File.AppendAllTextAsync(logPath, JsonSerializer.Serialize(record) + Environment.NewLine);
+            archive?.Append(plan?.RunId, new { source = "server", kind = "control", nodeId = plan?.NodeId, record });
         }
         finally { journal.Release(); }
     }
@@ -569,6 +580,26 @@ sealed class ManualControl
         var control = new ManualControl(directory, _ => device);
         try
         {
+            var runArchive = new RunArchive(Path.Combine(directory, "runs"));
+            var runDevice = new FakeControlDevice();
+            var runControl = new ManualControl(Path.Combine(directory, "archived-control"), _ => runDevice, archive: runArchive);
+            var runId = Guid.NewGuid().ToString("N");
+            var runAngles = runDevice.Snapshot().Angles.ToArray();
+            runAngles[0] = 540;
+            var runNodes = JsonSerializer.SerializeToElement(new[] { new { id = "pose-node", kind = "gesture", side = "left", speed = 30, force = 600,
+                gesture = new { angles = runAngles } } });
+            runArchive.Start(new(runId, "Archived pose", "serial", runNodes), new { });
+            var runPlan = await runControl.PreviewAsync(new("left", "pose", Speed: 30, Force: 600, Angles: runAngles, RunId: runId, NodeId: "pose-node"));
+            await runControl.ExecuteAsync(new(runPlan.Id, true));
+            var archivedEvents = JsonSerializer.SerializeToElement(runArchive.Read(runId)).GetProperty("events");
+            var samples = archivedEvents.EnumerateArray().Where(item => item.GetProperty("kind").GetString() == "sample").ToArray();
+            if (samples.Length < 8 || samples[^1].GetProperty("nodeId").GetString() != "pose-node" ||
+                samples[^1].GetProperty("snapshot").GetProperty("limits")[0].GetInt32() != 600 || runDevice.AngleWrites != 1)
+                throw new Exception("Archived node parameters or feedback missing");
+            runArchive.Finish(runId, new("completed", "test"));
+            try { await runControl.PreviewAsync(new("left", "pose", Speed: 30, Force: 600, Angles: runAngles, RunId: runId, NodeId: "pose-node")); throw new Exception("Finished run accepted command"); }
+            catch (InvalidOperationException) { }
+            Console.WriteLine("PASS: archived pose applies node parameters, records server feedback and rejects finished run commands. No hardware accessed.");
             var plan = await control.PreviewAsync(new("left", "angle", 0, 540));
             if (device.Writes != 0) throw new Exception("Preview wrote to device");
             try { await control.ExecuteAsync(new(plan.Id, false)); throw new Exception("Missing confirmation accepted"); }

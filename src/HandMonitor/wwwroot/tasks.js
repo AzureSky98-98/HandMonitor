@@ -1,6 +1,7 @@
 import { getGestures, gesturesReady } from './gestures.js';
 import { sharedLibraryReady, getLibrary, saveLibrary, newId } from './shared-library.js';
 import { runGestureTasks, gestureBlockReason, controlIsBusy } from './control-ui.js';
+import './run-history.js';
 
 const element = id => document.getElementById(id);
 const sideNames = { left: '左手', right: '右手' };
@@ -33,7 +34,10 @@ function validateTask(task) {
     if (node.side !== undefined && !['left', 'right'].includes(node.side)) throw new Error('节点轨道无效');
     if (node.kind === 'gesture') {
       if (typeof node.gestureId !== 'string' || !node.gestureId || node.gestureId.length > 80) throw new Error('手势引用无效');
+      if (node.speed !== undefined && (!Number.isInteger(node.speed) || node.speed < 10 || node.speed > 100)) throw new Error('节点速度范围为 10–100');
+      if (node.force !== undefined && (!Number.isInteger(node.force) || node.force < 50 || node.force > 1000)) throw new Error('节点力限标度范围为 50–1000');
     } else if (node.kind !== 'wait' || !Number.isFinite(node.seconds) || node.seconds < 0.1 || node.seconds > 300) throw new Error('等待时间范围为 0.1–300 秒');
+    if (node.note !== undefined && (typeof node.note !== 'string' || node.note.length > 300)) throw new Error('节点备注不能超过 300 字');
   }
   const clean = structuredClone(task);
   clean.mode ||= 'serial';
@@ -87,7 +91,8 @@ function move(id, index) {
 }
 function addGesture(id) {
   if (!editable() || draft.nodes.length >= 100 || !getGestures().some(gesture => gesture.id === id)) return;
-  draft.nodes.push({ id: newId(), kind: 'gesture', gestureId: id, side: getGestures().find(gesture => gesture.id === id).side }); changed();
+  draft.nodes.push({ id: newId(), kind: 'gesture', gestureId: id, side: getGestures().find(gesture => gesture.id === id).side,
+    speed: Number(element('control-speed').value), force: Number(element('control-force').value) }); changed();
 }
 function updateLibraryControls() {
   const select = element('task-select'); select.replaceChildren(new Option('新任务', ''));
@@ -106,10 +111,11 @@ function updateControls() {
   element('task-add-gesture').disabled = blocked || !element('task-gesture').value || draft.nodes.length >= 100;
   element('task-add-wait').disabled = blocked || draft.nodes.length >= 100;
   for (const control of element('task-nodes').querySelectorAll('button,input')) control.disabled = blocked || control.dataset.edge === 'true';
+  for (const input of element('task-nodes').querySelectorAll('[data-parameter]')) input.placeholder = `默认 ${element(`control-${input.dataset.parameter}`).value}`;
   const gestures = getGestures();
   const missing = draft.nodes.some(node => node.kind === 'gesture' && !gestures.some(gesture => gesture.id === node.gestureId && gesture.side === node.side));
   const reason = controller ? '任务正在执行' : missing ? '任务中有已删除或缺失的手势' : !draft.nodes.length ? '暂无节点' :
-    [...new Set(draft.nodes.map(node => node.side))].map(side => gestureBlockReason(side)).find(Boolean);
+    draft.nodes.map(node => gestureBlockReason(node.side, node)).find(Boolean);
   element('task-run').disabled = Boolean(reason);
   element('task-run').title = reason || '从第一个节点执行';
   element('task-stop').disabled = !controller || controller.signal.aborted;
@@ -123,7 +129,7 @@ function updateControls() {
     element(`task-track-progress-${side}`).textContent = `${count} / ${nodes.length}`;
     element(`task-track-empty-${side}`).hidden = nodes.length > 0;
     const laneMissing = nodes.some(node => node.kind === 'gesture' && !gestures.some(gesture => gesture.id === node.gestureId && gesture.side === side));
-    const issue = controller ? '任务正在执行' : !nodes.length ? '暂无节点' : laneMissing ? '手势缺失或左右手不一致' : gestureBlockReason(side);
+    const issue = controller ? '任务正在执行' : !nodes.length ? '暂无节点' : laneMissing ? '手势缺失或左右手不一致' : nodes.map(node => gestureBlockReason(side, node)).find(Boolean);
     element(`task-run-${side}`).disabled = Boolean(issue);
     element(`task-run-${side}`).title = issue || `执行${sideNames[side]}轨道`;
     element(`task-stop-${side}`).disabled = !controller || !runningSides.has(side) || laneControllers[side]?.signal.aborted || draft.mode !== 'parallel';
@@ -170,12 +176,29 @@ function render() {
       title.textContent = gesture ? `${sideNames[gesture.side]} · ${gesture.name}` : '手势已删除或缺失';
       detail.textContent = gesture ? gesture.angles.map((angle, channel) => `CH${channel} ${angle}`).join(' · ') : node.gestureId;
       content.append(title, detail);
+      const parameters = document.createElement('div'); parameters.className = 'task-node-parameters';
+      for (const [key, text, minimum, maximum] of [['speed', '速度', 10, 100], ['force', '力限标度', 50, 1000]]) {
+        const label = document.createElement('label'); label.textContent = text;
+        const input = document.createElement('input'); input.type = 'number'; input.min = minimum; input.max = maximum; input.step = '1';
+        input.dataset.parameter = key;
+        input.value = node[key] ?? ''; input.placeholder = `默认 ${element(`control-${key}`).value}`; input.setAttribute('aria-label', `${nodeLabel} ${text}`);
+        input.addEventListener('change', () => {
+          if (!editable()) return;
+          if (!input.checkValidity()) { input.reportValidity(); input.value = node[key] ?? ''; return; }
+          if (input.value === '') delete node[key]; else node[key] = Number(input.value);
+          changed();
+        });
+        label.append(input); parameters.append(label);
+      }
+      content.append(parameters);
     } else {
       title.textContent = '等待'; const label = document.createElement('label'); label.className = 'task-wait-label'; label.textContent = '秒';
       const input = document.createElement('input'); input.type = 'number'; input.min = '0.1'; input.max = '300'; input.step = '0.1'; input.value = node.seconds; input.setAttribute('aria-label', `${nodeLabel} 等待秒数`);
       input.addEventListener('change', () => { if (!editable()) return; if (!input.value || !input.reportValidity()) { input.value = node.seconds; return; } node.seconds = Number(input.value); changed(); });
       label.prepend(input); content.append(title, label);
     }
+    const note = document.createElement('input'); note.type = 'text'; note.maxLength = 300; note.value = node.note || ''; note.placeholder = '节点备注'; note.className = 'task-node-note'; note.setAttribute('aria-label', `${nodeLabel} 备注`);
+    note.addEventListener('change', () => { if (editable()) { node.note = note.value; changed(); } }); content.append(note);
     const status = document.createElement('span'); status.className = 'task-node-status'; status.textContent = phaseNames[phase];
     const actions = document.createElement('div'); actions.className = 'actions';
     const up = button('arrow-left', `前移${nodeLabel}`, () => move(node.id, indices[laneIndex - 1])); up.dataset.edge = String(laneIndex === 0);
@@ -218,11 +241,11 @@ async function run(side = null) {
   if (element(side ? `task-run-${side}` : 'task-run').disabled) return;
   const gestures = getGestures();
   const selected = draft.nodes.filter(node => !side || node.side === side);
-  const nodes = selected.map(node => node.kind === 'wait' ? { ...node } : { kind: 'gesture', gesture: gestures.find(gesture => gesture.id === node.gestureId) });
+  const nodes = selected.map(node => node.kind === 'wait' ? { ...node } : { ...node, gesture: gestures.find(gesture => gesture.id === node.gestureId) });
   controller = new AbortController(); laneControllers = { left: new AbortController(), right: new AbortController() };
   runningSides = new Set(selected.map(node => node.side)); phases.clear(); completed = 0; render();
   try {
-    await runGestureTasks(nodes, { signal: controller.signal, parallel: draft.mode === 'parallel',
+    await runGestureTasks(nodes, { signal: controller.signal, parallel: draft.mode === 'parallel', name: draft.name.trim() || '未命名任务', libraryRevision: getLibrary()?.revision,
       laneSignals: { left: laneControllers.left.signal, right: laneControllers.right.signal }, onProgress: (index, phase, text) => {
       phases.set(selected[index].id, phase); completed = [...phases.values()].filter(value => ['done', 'warning'].includes(value)).length;
       message(`${sideNames[selected[index].side]} · ${text}`); render();

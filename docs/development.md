@@ -7,6 +7,7 @@
 - `src/HandMonitor/ServerAccess.cs`：HTTP 监听地址校验、本机及局域网 Host 校验、同源写入校验和离线测试。
 - `src/HandMonitor/Control.cs`：单次计划、每手执行互斥、双手并行、日志恢复和假设备回归。
 - `src/HandMonitor/SharedLibrary.cs`：手势与任务共享持久化、版本冲突、旧库幂等迁移及冲突副本引用重映射；前端 `shared-library.js` 负责迁移和轮询同步。
+- `src/HandMonitor/RunArchive.cs`：运行快照、节点参数绑定、服务端反馈/控制事件、结果与报告下载。`run-history.js` 提供任务页档案列表；这不是后台任务执行器。
 - `src/HandMonitor/wwwroot/`：原生 ES modules。`app.js` 负责采样/实验，`gestures.js` 负责手势与分页，`control-ui.js` 负责执行，`tasks.js` 负责双轨，`connections.js` 负责连接表单。
 
 服务默认监听全部 IPv4 网卡。请求 Host 的 IP 和端口必须匹配实际接收连接的本机端点；回环连接还允许 `localhost`。所有 POST 要求同源 Origin 和每次启动生成的随机 `X-Control-Token`；连接保存会轮换令牌并作废计划。这是防跨站写入措施，不是登录认证，能够访问页面的局域网客户端也能获取令牌。只部署到可信网络，不应反向代理或端口映射暴露到公网。`--self-test` 用模拟 HTTP 上下文覆盖局域网/回环、错误 Host/端口、跨站和缺少/错误令牌，不启动服务或发送设备命令。
@@ -40,6 +41,8 @@ npm run test:browser
 Remove-Item Env:HAND_LIBRARY_ONLY
 ```
 
+节点参数和运行归档专项回归也可使用 `$env:HAND_RUN_ONLY = '1'` 运行同一脚本，完成后 `Remove-Item Env:HAND_RUN_ONLY`。测试拦截 `/api/runs**`，不得对真实档案接口写入模拟数据。完整回归仍使用不带这些变量的 `npm run test:browser`。
+
 Windows 默认使用已安装的 Edge；其他平台默认使用 Playwright Chromium，或 Windows 没有 Edge 时：
 
 ```powershell
@@ -51,6 +54,8 @@ npm run test:browser
 也可设置 `$env:HAND_MONITOR_URL = 'http://127.0.0.1:8766'` 测试指定服务的静态页面。测试使用隔离浏览器存储，拦截全部状态、连接配置、共享库和控制 API，模拟双轨并发、等待、中止、偏差继续执行、只读检测及保存，以及共享库跨地址同步、旧数据迁移和保存冲突，不修改真实配置、共享数据或设备。测试截图在 `artifacts/screenshots`。
 
 UI 测试不是硬件试动验证。更换型号、固件、控制方式或手部映射后，需要另行安排现场验收。
+
+运行归档 API：`POST /api/runs/start` 创建快照；控制预览可带 `runId`、`nodeId`，后端核对节点速度、力限、目标和手部；`POST /api/runs/{id}/events` 记录浏览器事件及最近服务反馈，`POST /api/runs/{id}/finish` 提交结束状态。`GET /api/runs` 列出最近档案，`GET /api/runs/{id}/download` 下载 JSON，`GET /api/runs/{id}/report` 下载 Markdown。POST 沿用同源令牌校验，所有归档路径由 GUID 限定。浏览器与服务端事件区分来源；没有结束记录不代表成功。现阶段没有新增控制权租约或后端任务调度。
 
 ## 资源与依赖
 

@@ -9,6 +9,7 @@
 local/
 /hand-monitor/
 artifacts/
+migration/
 node_modules/
 .vs/
 .idea/

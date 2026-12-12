@@ -10,6 +10,7 @@ if (args.Contains("--self-test"))
     ConnectionStore.SelfTest();
     ServerAccess.SelfTest();
     SharedLibrary.SelfTest();
+    RunArchive.SelfTest();
     await ManualControl.SelfTestAsync();
     return;
 }
@@ -18,11 +19,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls(ServerAccess.ValidateListenUrl(builder.Configuration["urls"] ?? "http://0.0.0.0:8765"));
 builder.Services.AddSingleton(new ConnectionStore(Path.Combine(builder.Environment.ContentRootPath, "config")));
 builder.Services.AddSingleton(_ => new SharedLibrary(Path.Combine(builder.Environment.ContentRootPath, "data")));
+builder.Services.AddSingleton(_ => new RunArchive(Path.Combine(builder.Environment.ContentRootPath, "data", "runs")));
 builder.Services.AddSingleton<HandSampler>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<HandSampler>());
 builder.Services.AddSingleton(provider => new ManualControl(Path.Combine(builder.Environment.ContentRootPath, "logs"),
     factory: side => new HandConnection(provider.GetRequiredService<ConnectionStore>().Current, side),
-    observer: provider.GetRequiredService<HandSampler>().PublishControlSnapshot, observationDelay: TimeSpan.FromMilliseconds(250)));
+    observer: provider.GetRequiredService<HandSampler>().PublishControlSnapshot, observationDelay: TimeSpan.FromMilliseconds(250), archive: provider.GetRequiredService<RunArchive>()));
 var controlToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var app = builder.Build();
 app.Use(async (context, next) =>
@@ -38,6 +40,37 @@ app.Use(async (context, next) =>
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.MapGet("/api/runs", (RunArchive archive) => Results.Ok(archive.List()));
+app.MapPost("/api/runs/start", (RunStart request, RunArchive archive, ConnectionStore connections) =>
+{
+    try { return Results.Ok(archive.Start(request, new { connections = connections.Current, software = typeof(RunArchive).Assembly.GetName().Version?.ToString() })); }
+    catch (Exception exception) { return Results.Json(new { error = "运行归档创建失败，未执行动作：" + exception.GetBaseException().Message }, statusCode: 409); }
+});
+app.MapPost("/api/runs/{id}/finish", (string id, RunFinish request, RunArchive archive) =>
+{
+    try { return Results.Ok(archive.Finish(id, request)); }
+    catch (Exception exception) { return Results.Json(new { error = "结束记录保存失败：" + exception.GetBaseException().Message }, statusCode: 409); }
+});
+app.MapPost("/api/runs/{id}/events", (string id, System.Text.Json.JsonElement request, RunArchive archive, HandSampler sampler) =>
+{
+    try
+    {
+        if (request.GetRawText().Length > 16000) return Results.BadRequest(new { error = "事件过大" });
+        archive.Append(id, new { source = "browser", at = DateTimeOffset.UtcNow, data = request, serverFeedback = sampler.Snapshot() });
+        return Results.Ok(new { ok = true });
+    }
+    catch (Exception exception) { return Results.Json(new { error = exception.GetBaseException().Message }, statusCode: 409); }
+});
+app.MapGet("/api/runs/{id}/download", (string id, RunArchive archive) =>
+{
+    try { return Results.File(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(archive.Read(id), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { WriteIndented = true }), "application/json", $"run-{Guid.Parse(id):N}.json"); }
+    catch { return Results.NotFound(new { error = "档案不存在或无法读取" }); }
+});
+app.MapGet("/api/runs/{id}/report", (string id, RunArchive archive) =>
+{
+    try { return Results.File(System.Text.Encoding.UTF8.GetBytes(archive.Report(id)), "text/markdown; charset=utf-8", $"run-{Guid.Parse(id):N}.md"); }
+    catch { return Results.NotFound(new { error = "档案不存在或无法读取" }); }
+});
 app.MapGet("/api/library", (SharedLibrary library) =>
 {
     try { return Results.Ok(library.Read()); }
@@ -265,11 +298,15 @@ sealed class HandConnection(ConnectionSettings settings, string side) : IControl
     {
         settings.Validate();
         if (!endpoint.Enabled) throw new InvalidOperationException("此手未启用，请在连接配置中启用");
-        var adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(network =>
-            network.OperationalStatus == OperationalStatus.Up &&
-            (string.IsNullOrEmpty(settings.AdapterId) || network.Id == settings.AdapterId) &&
-            network.GetIPProperties().UnicastAddresses.Any(ip => ip.Address.ToString() == settings.SourceAddress));
-        if (adapter is null) throw new IOException($"电脑没有已连接的网卡持有 {settings.SourceAddress}，请检查网线、静态 IPv4 和连接配置");
+        NetworkInterface? adapter = null;
+        if (settings.SourceAddress != "127.0.0.1")
+        {
+            adapter = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(network =>
+                network.OperationalStatus == OperationalStatus.Up &&
+                (string.IsNullOrEmpty(settings.AdapterId) || network.Id == settings.AdapterId) &&
+                network.GetIPProperties().UnicastAddresses.Any(ip => ip.Address.ToString() == settings.SourceAddress));
+            if (adapter is null) throw new IOException($"电脑没有已连接的网卡持有 {settings.SourceAddress}，请检查网线、静态 IPv4 和连接配置");
+        }
         client = new TcpClient(AddressFamily.InterNetwork)
         {
             ReceiveTimeout = 700,
@@ -277,7 +314,7 @@ sealed class HandConnection(ConnectionSettings settings, string side) : IControl
             NoDelay = true
         };
         client.Client.Bind(new IPEndPoint(IPAddress.Parse(settings.SourceAddress), 0));
-        if (OperatingSystem.IsWindows())
+        if (OperatingSystem.IsWindows() && adapter is not null)
         {
             var interfaceIndex = adapter.GetIPProperties().GetIPv4Properties().Index;
             client.Client.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31,

@@ -1,3 +1,5 @@
+import { newId } from './shared-library.js';
+
 const element = id => document.getElementById(id);
 const sideNames = { left: '左手', right: '右手' };
 const channelNames = ['小拇指弯曲', '无名指弯曲', '中指弯曲', '食指弯曲', '拇指弯曲', '拇指旋转'];
@@ -13,7 +15,7 @@ let taskSides = new Set();
 
 function cancelPendingPreview() { contextVersion++; }
 
-function controlBlockReason(hand, ownsOperation = false) {
+function controlBlockReason(hand, ownsOperation = false, settings = {}) {
   if (!ownsOperation && (busy || payload?.control?.busy)) return '正在执行或复核，暂不可再次提交';
   if (uncertain) return '上次执行结果待核查，尚不能继续试动';
   if (!payload?.control) return '控制服务不可用';
@@ -21,8 +23,10 @@ function controlBlockReason(hand, ownsOperation = false) {
   if (!fresh(hand)) return '当前手离线或反馈已过期';
   if (hand.faultBytes?.some(value => value !== 0)) return '当前手报告设备故障';
   if (!element('control-debug-mode').checked) return '调试模式未开启';
-  if (!element('control-speed').value || !element('control-speed').checkValidity()) return '速度范围为 10–100';
-  if (!element('control-force').value || !element('control-force').checkValidity()) return '力限范围为 50–1000';
+  const speed = settings.speed ?? Number(element('control-speed').value);
+  const force = settings.force ?? Number(element('control-force').value);
+  if (!Number.isInteger(speed) || speed < 10 || speed > 100) return '速度范围为 10–100';
+  if (!Number.isInteger(force) || force < 50 || force > 1000) return '力限范围为 50–1000';
   return '';
 }
 
@@ -94,14 +98,16 @@ function render() {
   updateReview();
   window.dispatchEvent(new Event('control-ui-change'));
 }
-export function gestureBlockReason(side) {
-  return controlBlockReason(payload?.hands?.find(hand => hand.id === side));
+export function gestureBlockReason(side, settings = {}) {
+  return controlBlockReason(payload?.hands?.find(hand => hand.id === side), false, settings);
 }
 export function controlIsBusy() { return busy || Boolean(payload?.control?.busy); }
 export function controlNeedsReview() { return uncertain || Boolean(payload?.control?.locked); }
-export async function runGestureTasks(nodes, { signal, onProgress = () => {}, parallel = false, laneSignals = {} } = {}) {
+export async function runGestureTasks(nodes, { signal, onProgress = () => {}, parallel = false, laneSignals = {}, name = '单次手势', libraryRevision = null } = {}) {
   if (!Array.isArray(nodes) || !nodes.length || nodes.length > 100) throw new Error('任务需要 1–100 个节点');
-  const snapshot = structuredClone(nodes);
+  const snapshot = structuredClone(nodes).map(node => ({ ...node, id: node.id || newId(),
+    side: node.kind === 'gesture' ? node.gesture?.side : node.side || element('control-side').value,
+    ...(node.kind === 'gesture' ? { speed: node.speed ?? Number(element('control-speed').value), force: node.force ?? Number(element('control-force').value) } : {}) }));
   for (const node of snapshot) {
     if (node.kind === 'wait') {
       if (!Number.isFinite(node.seconds) || node.seconds < 0.1 || node.seconds > 300) throw new Error('等待时间范围为 0.1–300 秒');
@@ -112,20 +118,24 @@ export async function runGestureTasks(nodes, { signal, onProgress = () => {}, pa
   }
   const side = snapshot.find(node => node.kind === 'gesture')?.gesture.side || element('control-side').value;
   const sides = new Set(snapshot.map(node => node.kind === 'gesture' ? node.gesture.side : node.side || side));
-  for (const handSide of sides) {
-    const reason = gestureBlockReason(handSide);
-    if (reason) throw new Error(`${sideNames[handSide]}：${reason}`);
+  for (const node of snapshot) {
+    const reason = gestureBlockReason(node.side, node);
+    if (reason) throw new Error(`${sideNames[node.side]}：${reason}`);
   }
   const version = contextVersion;
   const token = payload.controlToken;
-  const speed = Number(element('control-speed').value);
-  const force = Number(element('control-force').value);
+  const runId = newId();
+  let archived = false;
+  let warning = false;
+  let failure = null;
+  let status = 'failed';
+  let finishMessage = '';
   let halted = false;
   taskSides = sides; busy = true; render();
-  function guard(handSide) {
+  function guard(handSide, node) {
     if (halted || signal?.aborted || laneSignals[handSide]?.aborted || contextVersion !== version || payload?.controlToken !== token || document.hidden)
       throw new Error('剩余任务已停止；已发出的动作不会被撤销');
-    const issue = controlBlockReason(payload?.hands?.find(hand => hand.id === handSide), true);
+    const issue = controlBlockReason(payload?.hands?.find(hand => hand.id === handSide), true, node);
     if (issue) throw new Error(issue);
   }
   const indexed = snapshot.map((node, index) => ({ node, index, side: node.kind === 'gesture' ? node.gesture.side : node.side || side }));
@@ -135,16 +145,18 @@ export async function runGestureTasks(nodes, { signal, onProgress = () => {}, pa
     try {
     for (const { index, node, side: currentSide } of items) {
       handSide = currentSide;
-      guard(handSide);
+      guard(handSide, node);
       let completionPhase = 'done';
       let completionMessage = '已完成';
       onProgress(index, 'running', node.kind === 'wait' ? `等待 ${node.seconds} 秒` : `正在执行 ${node.gesture.name}`);
+      await post(`/api/runs/${runId}/events`, { nodeId: node.id, phase: 'running' });
+      guard(handSide, node);
       if (node.kind === 'wait') {
         const until = Date.now() + node.seconds * 1000;
-        while (Date.now() < until) { guard(handSide); await new Promise(resolve => setTimeout(resolve, Math.min(100, until - Date.now()))); }
+        while (Date.now() < until) { guard(handSide, node); await new Promise(resolve => setTimeout(resolve, Math.min(100, until - Date.now()))); }
       } else {
-        const prepared = await post('/api/control/preview', { side: handSide, kind: 'pose', angles: node.gesture.angles, speed, force });
-        guard(handSide);
+        const prepared = await post('/api/control/preview', { side: handSide, kind: 'pose', angles: node.gesture.angles, speed: node.speed, force: node.force, runId, nodeId: node.id });
+        guard(handSide, node);
         let result;
         try { result = await post('/api/control/execute', { id: prepared.id, confirmed: true }); }
         catch (error) {
@@ -153,12 +165,14 @@ export async function runGestureTasks(nodes, { signal, onProgress = () => {}, pa
           throw error;
         }
         if (result.reached !== true || result.settled === false) {
+          warning = true;
           completionPhase = 'warning';
           completionMessage = result.message || '命令已写入，反馈有偏差；继续后续任务';
         }
       }
+      await post(`/api/runs/${runId}/events`, { nodeId: node.id, phase: completionPhase, message: completionMessage });
       onProgress(index, completionPhase, completionMessage);
-      guard(handSide);
+      guard(handSide, node);
     }
     } catch (error) {
       if (!laneSignals[handSide]?.aborted) halted = true;
@@ -166,10 +180,24 @@ export async function runGestureTasks(nodes, { signal, onProgress = () => {}, pa
     }
   }
   try {
+    await post('/api/runs/start', { id: runId, name, mode: parallel ? 'parallel' : 'serial', nodes: snapshot, libraryRevision });
+    archived = true;
+    window.dispatchEvent(new Event('run-archive-change'));
     const results = await Promise.allSettled(lanes.map(runLane));
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure) throw failure.reason;
-  } finally { taskSides = new Set(); busy = false; render(); }
+    const rejected = results.find(result => result.status === 'rejected');
+    if (rejected) throw rejected.reason;
+    status = warning ? 'warning' : 'completed'; finishMessage = warning ? '任务结束，存在反馈偏差' : '任务执行完成；未判定抓取成功';
+  } catch (error) {
+    failure = error; finishMessage = error.message;
+    if (!uncertain && (signal?.aborted || Object.values(laneSignals).some(lane => lane.aborted) || contextVersion !== version || document.hidden)) status = 'stopped';
+  } finally {
+    if (archived) {
+      try { await post(`/api/runs/${runId}/finish`, { status, message: finishMessage.slice(0, 4000) }); }
+      catch (error) { failure = new Error(`${finishMessage}；结束归档未确认：${error.message}。已写入的服务端记录仍保留，运行 ID ${runId}`); }
+    }
+    taskSides = new Set(); busy = false; render(); window.dispatchEvent(new Event('run-archive-change'));
+  }
+  if (failure) throw failure;
 }
 function updateReview() {
   element('control-review-panel').hidden = !review;

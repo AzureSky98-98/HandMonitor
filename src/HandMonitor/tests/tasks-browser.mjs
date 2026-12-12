@@ -25,12 +25,33 @@ page.on('pageerror', error => errors.push(error.message));
 const base = process.env.HAND_MONITOR_URL || `http://127.0.0.1:${staticServer.address().port}`;
 const state = { token: 'mock-only', locked: false, connected: true, reached: true, fail: false, delayPreview: false, delayExecute: false };
 let previewRelease;
+const previewReleases = new Set();
 let executeRelease;
 const executeReleases = new Map();
 let nextId = 0;
 const plans = new Map();
 const requests = [];
 const configurationRequests = [];
+const runs = new Map();
+let archiveUnavailable = false;
+async function runRoute(route) {
+  const path = new URL(route.request().url()).pathname;
+  if (archiveUnavailable) return route.fulfill({ status: 503, json: { error: '模拟归档不可用' } });
+  if (path.endsWith('/start')) {
+    const body = route.request().postDataJSON();
+    runs.set(body.id, { ...body, startedAt: new Date().toISOString(), status: 'unconfirmed', events: [] });
+    return route.fulfill({ json: { id: body.id } });
+  }
+  if (path === '/api/runs') return route.fulfill({ json: [...runs.values()].reverse() });
+  const run = runs.get(path.split('/')[3]);
+  assert.ok(run, `Missing run: ${path}`);
+  if (path.endsWith('/events')) run.events.push(route.request().postDataJSON());
+  if (path.endsWith('/finish')) Object.assign(run, route.request().postDataJSON());
+  if (path.endsWith('/download')) return route.fulfill({ json: run });
+  if (path.endsWith('/report')) return route.fulfill({ contentType: 'text/markdown', body: `# ${run.name}\n${run.status}` });
+  return route.fulfill({ json: { ok: true } });
+}
+await context.route('**/api/runs**', runRoute);
 let settings = { sourceAddress: '192.168.123.100', adapterId: 'mock-adapter',
   left: { enabled: true, address: '192.168.123.210', port: 6000, unitId: 255 },
   right: { enabled: true, address: '192.168.123.211', port: 6000, unitId: 255 } };
@@ -95,12 +116,17 @@ await context.route('**/api/control/**', async route => {
   const path = new URL(route.request().url()).pathname;
   const body = route.request().postDataJSON(); requests.push({ path, body });
   if (path.endsWith('/review')) return route.fulfill({ json: {
-    id: 'review-only', side: body.side, samples: 10, spread: [0, 0, 0, 0, 0, 0], canRecover: true, expiresAt: new Date(Date.now() + 60000).toISOString(),
+    id: 'review-only', incidentId: null, side: body.side, samples: 10, spread: [0, 0, 0, 0, 0, 0], canRecover: true, expiresAt: new Date(Date.now() + 60000).toISOString(),
     snapshot: { angles: angles[body.side], targets: angles[body.side], speeds: [50, 50, 50, 50, 50, 50], limits: [700, 700, 700, 700, 700, 700], forces: [0, 0, 0, 0, 0, 0], temperatures: [30, 30, 30, 30, 30, 30] }
   } });
   if (path.endsWith('/preview')) {
+    if (body.runId) {
+      const node = runs.get(body.runId)?.nodes.find(node => node.id === body.nodeId);
+      assert.ok(node, 'Every command requires its archived node');
+      assert.equal(node.speed, body.speed); assert.equal(node.force, body.force); assert.deepEqual(node.gesture.angles, body.angles);
+    }
     const id = String(++nextId); plans.set(id, body);
-    if (state.delayPreview) await new Promise(resolve => { previewRelease = resolve; });
+    if (state.delayPreview) await new Promise(resolve => { previewReleases.add(resolve); previewRelease = () => { for (const release of previewReleases) release(); previewReleases.clear(); }; });
     return route.fulfill({ json: { id, side: body.side, kind: body.kind } });
   }
   if (path.endsWith('/execute')) {
@@ -134,7 +160,7 @@ try {
   assert.equal(shared.gestures.records.length, 2); assert.equal(shared.tasks.tasks[0].id, 'migrated-task');
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-task-library-v1')).version), 1);
   console.log('PASS old gesture/task libraries migrate together and local backups remain unchanged');
-  if (process.env.HAND_LIBRARY_ONLY === '1') {
+  if (process.env.HAND_LIBRARY_ONLY === '1' || process.env.HAND_RUN_ONLY === '1') {
     shared.tasks.tasks.push({ id: 'shared-test', name: '双手任务测试', mode: 'parallel', nodes: [
       { id: 'shared-right', kind: 'gesture', gestureId: 'open-right', side: 'right' },
       { id: 'shared-left', kind: 'gesture', gestureId: 'close-left', side: 'left' }
@@ -304,6 +330,52 @@ try {
   console.log('PASS legacy tasks retain serial order and original storage until explicitly saved');
   }
 
+  const settingsTask = shared.tasks.tasks.find(task => task.name === '双手任务测试');
+  settingsTask.mode = 'parallel'; settingsTask.nodes = [
+    { id: 'parameter-right', kind: 'gesture', gestureId: 'open-right', side: 'right' },
+    { id: 'parameter-left', kind: 'gesture', gestureId: 'close-left', side: 'left' }
+  ]; shared.revision++;
+  await reset();
+  await page.locator('#control-force').fill('750');
+  assert.equal(await page.locator('[aria-label="右手节点 1 力限标度"]').getAttribute('placeholder'), '默认 750');
+  await page.locator('#control-force').fill('700');
+  await page.locator('[aria-label="右手节点 1 速度"]').fill('35'); await page.locator('[aria-label="右手节点 1 速度"]').press('Tab');
+  await page.locator('[aria-label="右手节点 1 力限标度"]').fill('800'); await page.locator('[aria-label="右手节点 1 力限标度"]').press('Tab');
+  await page.locator('[aria-label="右手节点 1 备注"]').fill('节点参数回归'); await page.locator('[aria-label="右手节点 1 备注"]').press('Tab');
+  await page.locator('[aria-label="左手节点 1 速度"]').fill('20'); await page.locator('[aria-label="左手节点 1 速度"]').press('Tab');
+  await page.locator('[aria-label="左手节点 1 力限标度"]').fill('550'); await page.locator('[aria-label="左手节点 1 力限标度"]').press('Tab');
+  await page.locator('#task-save').click(); await page.waitForFunction(() => document.querySelector('#task-save-state').textContent === '已保存');
+  await reset();
+  assert.equal(await page.locator('[aria-label="右手节点 1 速度"]').inputValue(), '35');
+  assert.equal(await page.locator('[aria-label="左手节点 1 力限标度"]').inputValue(), '550');
+  const nodeCount = await page.locator('.task-node').count();
+  await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('任务完成'));
+  assert.equal(previews().find(request => request.body.side === 'right').body.speed, 35);
+  assert.equal(previews().find(request => request.body.side === 'right').body.force, 800);
+  assert.equal(previews().find(request => request.body.side === 'left').body.speed, 20);
+  assert.equal(previews().find(request => request.body.side === 'left').body.force, 550);
+  const completedRun = [...runs.values()].at(-1);
+  assert.equal(completedRun.status, 'completed'); assert.equal(completedRun.nodes.length, nodeCount);
+  assert.ok(completedRun.nodes.some(node => node.note === '节点参数回归'));
+  await page.locator('#run-history-refresh').click();
+  await page.locator('#run-history-body a').first().waitFor();
+  assert.ok((await page.locator('#run-history-body').textContent()).includes('命令完成'));
+  const download = await page.locator('#run-history-body a').filter({ hasText: 'JSON' }).first().getAttribute('href');
+  const downloaded = await page.evaluate(async path => (await fetch(path)).json(), download);
+  assert.equal(downloaded.id, completedRun.id);
+  await reset(); archiveUnavailable = true; await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('模拟归档不可用'));
+  assert.equal(executions().length, 0); assert.equal(previews().length, 0); archiveUnavailable = false;
+  await reset(); state.fail = true; await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('模拟写后故障'));
+  assert.equal([...runs.values()].at(-1).status, 'failed');
+  await reset(); state.delayPreview = true; await page.locator('#task-run').click(); await until(() => previewRelease);
+  await page.locator('#task-stop').click(); state.delayPreview = false; previewRelease();
+  await page.waitForFunction(() => document.querySelector('#task-stop').disabled);
+  assert.equal(executions().length, 0); assert.equal([...runs.values()].at(-1).status, 'stopped');
+  console.log('PASS node speed/force/notes persistence, per-command frozen parameters, history downloads, archive failure blocks writes, failure and cancellation archived');
+
   await reset();
   const otherContext = await browser.newContext();
   try {
@@ -311,6 +383,7 @@ try {
     await otherContext.route('**/api/**', route => {
       const path = new URL(route.request().url()).pathname;
       if (path.startsWith('/api/library')) return libraryRoute(route);
+      if (path.startsWith('/api/runs')) return runRoute(route);
       if (path === '/api/state') return route.fulfill({ json: { feedbackReadOnly: true, controlToken: state.token, control: { busy: false, locked: false }, hands: [] } });
       throw new Error(`Second client must not access devices: ${path}`);
     });
@@ -373,6 +446,7 @@ try {
       await page.locator(`#tab-${tab}`).click();
       assert.equal(await page.locator('[role=tabpanel]:visible').count(), 1);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${width} ${tab} overflow`);
+      if (tab === 'tasks') await page.screenshot({ path: join(screenshots, `task-archives-${width}.png`), fullPage: true });
     }
     await page.screenshot({ path: join(screenshots, `connections-${width}.png`), fullPage: true });
   }
