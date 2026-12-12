@@ -2,4 +2,6 @@
 dotnet run --project .\src\HandMonitor\HandMonitor.csproj --configuration Release --no-launch-profile
 
 打开 http://127.0.0.1:8765/#connections
+局域网其他设备：打开启动窗口列出的 LAN 地址（电脑的局域网 IP:8765）。
+若无法访问，请在 Windows 防火墙中允许服务在可信专用网络通信；当前无账号认证，仅限可信网络。
 新机器安装、网卡设置与连接排查请看根目录 README.md。

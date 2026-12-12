@@ -4,10 +4,11 @@
 
 - `src/HandMonitor/Program.cs`：本机 HTTP 服务、路由、采样和 Modbus 连接。
 - `src/HandMonitor/Connections.cs`：连接配置校验、原子替换保存、网卡枚举、只读检测。
+- `src/HandMonitor/ServerAccess.cs`：HTTP 监听地址校验、本机及局域网 Host 校验、同源写入校验和离线测试。
 - `src/HandMonitor/Control.cs`：单次计划、每手执行互斥、双手并行、日志恢复和假设备回归。
 - `src/HandMonitor/wwwroot/`：原生 ES modules。`app.js` 负责采样/实验，`gestures.js` 负责手势与分页，`control-ui.js` 负责执行，`tasks.js` 负责双轨，`connections.js` 负责连接表单。
 
-服务只允许本机 Host。所有 POST 要求同源 Origin 和每次启动生成的随机 `X-Control-Token`；连接保存会轮换令牌并作废计划。它不是对恶意本机进程的隔离层，也不应反向代理暴露到公网。
+服务默认监听全部 IPv4 网卡。请求 Host 的 IP 和端口必须匹配实际接收连接的本机端点；回环连接还允许 `localhost`。所有 POST 要求同源 Origin 和每次启动生成的随机 `X-Control-Token`；连接保存会轮换令牌并作废计划。这是防跨站写入措施，不是登录认证，能够访问页面的局域网客户端也能获取令牌。只部署到可信网络，不应反向代理或端口映射暴露到公网。`--self-test` 用模拟 HTTP 上下文覆盖局域网/回环、错误 Host/端口、跨站和缺少/错误令牌，不启动服务或发送设备命令。
 
 配置保存与诊断要求所有手部控制空闲，并持有双手采样锁。单手控制之间互斥，不同手可以并行。生产注入连接工厂时必须保留 250ms 观察间隔，假设备测试才使用零延迟。
 

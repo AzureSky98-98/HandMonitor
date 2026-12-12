@@ -8,16 +8,13 @@ if (args.Contains("--self-test"))
 {
     ControlRules.SelfTest();
     ConnectionStore.SelfTest();
+    ServerAccess.SelfTest();
     await ManualControl.SelfTestAsync();
     return;
 }
 
 var builder = WebApplication.CreateBuilder(args);
-var listenUrl = builder.Configuration["urls"] ?? "http://127.0.0.1:8765";
-if (!Uri.TryCreate(listenUrl, UriKind.Absolute, out var listenUri) || listenUri.Scheme != "http" ||
-    listenUri.Host is not ("127.0.0.1" or "localhost"))
-    throw new InvalidOperationException("Only a single localhost HTTP URL is supported");
-builder.WebHost.UseUrls(listenUrl);
+builder.WebHost.UseUrls(ServerAccess.ValidateListenUrl(builder.Configuration["urls"] ?? "http://0.0.0.0:8765"));
 builder.Services.AddSingleton(new ConnectionStore(Path.Combine(builder.Environment.ContentRootPath, "config")));
 builder.Services.AddSingleton<HandSampler>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<HandSampler>());
@@ -28,14 +25,7 @@ var controlToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var app = builder.Build();
 app.Use(async (context, next) =>
 {
-    if (context.Request.Host.Host is not ("127.0.0.1" or "localhost"))
-    {
-        context.Response.StatusCode = 403;
-        return;
-    }
-    if (context.Request.Method == "POST" &&
-        (context.Request.Headers["X-Control-Token"] != controlToken ||
-         context.Request.Headers.Origin != $"http://{context.Request.Host}"))
+    if (!ServerAccess.IsAllowed(context, controlToken))
     {
         context.Response.StatusCode = 403;
         return;
