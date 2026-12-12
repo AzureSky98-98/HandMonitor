@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RH56 · 双手通道观测台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/lucide.min.js" defer></script>
+  <script type="module" src="/app.js"></script>
+  <script type="module" src="/control-ui.js"></script>
+  <script type="module" src="/gestures.js"></script>
+  <script type="module" src="/tasks.js"></script>
+  <script type="module" src="/connections.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">RH56</span><span>通道观测台</span></div>
+    <div class="connection"><span class="readonly"><i data-lucide="shield-check"></i>实时采集 · 手动调试</span><span id="server-status" role="status">正在连接</span></div>
+  </header>
+  <main>
+    <section class="intro">
+      <div><div class="eyebrow">INSPIRE ROBOTS / RH56DFTP</div><h1 id="workspace-heading">实时监测</h1><p>每只手 12 个机械关节 / 6 个控制自由度 <span class="divider">·</span> 归一化角度 0–1000</p></div>
+      <div class="equipment"><img src="/assets/device.jpg" alt="现场右手设备参考照片"><div><strong>物理通道映射</strong><span>待实验确认</span></div></div>
+    </section>
+    <aside class="safety"><i data-lucide="triangle-alert"></i><span>勿强掰手指。软件停止、关闭调试模式均不是硬件急停。</span></aside>
+
+    <div class="workspace-tabs" role="tablist" aria-label="工作台分页">
+      <button id="tab-monitor" role="tab" aria-controls="monitor-panel" aria-selected="true"><i data-lucide="activity"></i>实时监测</button>
+      <button id="tab-control" role="tab" aria-controls="control-panel" aria-selected="false" tabindex="-1"><i data-lucide="sliders-horizontal"></i>角度控制</button>
+      <button id="tab-experiments" role="tab" aria-controls="experiments-panel" aria-selected="false" tabindex="-1"><i data-lucide="scan-line"></i>通道实验</button>
+      <button id="tab-gestures" role="tab" aria-controls="gestures-panel" aria-selected="false" tabindex="-1"><i data-lucide="library"></i>手势库</button>
+      <button id="tab-tasks" role="tab" aria-controls="tasks-panel" aria-selected="false" tabindex="-1"><i data-lucide="list-ordered"></i>手势任务编排</button>
+      <button id="tab-connections" role="tab" aria-controls="connections-panel" aria-selected="false" tabindex="-1"><i data-lucide="ethernet-port"></i>连接配置</button>
+    </div>
+    <div id="execution-settings" class="execution-settings" hidden>
+      <label class="debug-mode"><input id="control-debug-mode" type="checkbox" role="switch">调试模式<span id="control-debug-state">未开启</span></label>
+      <label>速度标度<input id="control-speed" type="number" min="10" max="100" step="1" value="50" required></label>
+      <label>力限标度 / g<input id="control-force" type="number" min="50" max="1000" step="1" value="700" required></label>
+    </div>
+    <div id="monitor-panel" role="tabpanel" aria-labelledby="tab-monitor">
+    <section class="hands" aria-label="实时双手反馈">
+      <article class="hand" id="hand-left">
+        <div class="hand-heading"><div><span class="hand-label">L</span><h2>左手</h2><code>192.168.123.210</code></div><span class="state-badge" data-state>连接中</span></div>
+        <div class="hand-meta"><span data-sample>尚无数据</span><span data-fault>故障状态未知</span></div>
+        <div class="chart-wrap"><canvas data-chart aria-label="左手六通道实时角度曲线" role="img"></canvas><span class="chart-unit">0–1000 / 最近 30 秒</span></div>
+        <div class="channel-table"><div class="channel-row table-head"><span>通道 / 手册参考</span><span>角度</span><span>Δ 基线</span><span>力 / g</span><span>电流 / mA</span></div><div data-channels></div></div>
+        <p class="hand-error" data-error role="status"></p>
+      </article>
+      <article class="hand" id="hand-right">
+        <div class="hand-heading"><div><span class="hand-label">R</span><h2>右手</h2><code>192.168.123.211</code></div><span class="state-badge" data-state>连接中</span></div>
+        <div class="hand-meta"><span data-sample>尚无数据</span><span data-fault>故障状态未知</span></div>
+        <div class="chart-wrap"><canvas data-chart aria-label="右手六通道实时角度曲线" role="img"></canvas><span class="chart-unit">0–1000 / 最近 30 秒</span></div>
+        <div class="channel-table"><div class="channel-row table-head"><span>通道 / 手册参考</span><span>角度</span><span>Δ 基线</span><span>力 / g</span><span>电流 / mA</span></div><div data-channels></div></div>
+        <p class="hand-error" data-error role="status"></p>
+      </article>
+    </section>
+
+    </div>
+    <section id="control-panel" class="manual-control" role="tabpanel" aria-labelledby="tab-control" hidden>
+      <div class="section-heading"><h2 id="control-heading">手动角度控制</h2></div>
+      <p class="control-warning">执行会驱动真实设备。全手活动范围须清空，现场须可立即断电；通道名称为手册参考。</p>
+      <div class="control-fields">
+        <label>控制手<select id="control-side"><option value="left">左手 · 192.168.123.210</option><option value="right">右手 · 192.168.123.211</option></select></label>
+        <label>通道（手册参考）<select id="control-channel"><option value="0">CH0 · 小拇指</option><option value="1">CH1 · 无名指</option><option value="2">CH2 · 中指</option><option value="3">CH3 · 食指</option><option value="4">CH4 · 拇指弯曲</option><option value="5">CH5 · 拇指旋转</option></select></label>
+        <div class="control-current"><span>当前反馈</span><strong id="control-current">—</strong></div>
+      </div>
+      <div class="angle-editor"><label for="angle-range">目标 · 0–1000</label><input id="angle-range" type="range" min="0" max="1000" step="1" value="0" disabled><input id="angle-target" type="number" min="0" max="1000" step="1" value="0" aria-label="目标角度归一化值" disabled><button id="angle-sync" class="icon-button" title="从当前反馈填入目标" aria-label="从当前反馈填入目标" disabled><i data-lucide="refresh-cw"></i></button><button id="angle-preview" class="primary" disabled><i data-lucide="send"></i>执行角度</button></div>
+      <div class="control-summary"><span>角度范围 0–1000</span><span id="control-delta">尚无有效反馈</span><span id="control-status" role="status">等待控制服务</span></div>
+      <p id="angle-availability" class="control-message" role="status">暂不可试动：等待设备状态</p>
+      <div id="control-targets" class="control-targets control-feedback" aria-label="六通道实时角度与手册映射"></div>
+      <div class="actions"><button id="limits-preview" disabled><i data-lucide="settings-2"></i>应用参数</button></div>
+      <p id="control-message" class="control-message" role="status">未发送控制命令</p>
+      <details id="control-diagnostics">
+        <summary>设备核查与异常记录</summary>
+        <p class="control-warning">单通道命令的其余五项按手册写 -1 忽略，本机隔离效果仍待验证。此前出现过多通道运动；软件锁定不能撤销已发送命令。</p>
+        <div class="actions"><button id="control-review" disabled><i data-lucide="scan-line"></i>只读核查</button><span id="control-incident" class="control-message" role="status"></span></div>
+        <pre id="control-evidence" class="control-evidence" hidden></pre>
+        <div id="control-review-panel" class="control-review" hidden>
+          <h3 id="control-review-title">设备核查</h3>
+          <div class="records-scroll"><table><thead><tr><th>通道</th><th>实际角度</th><th>设备目标</th><th>实际−目标</th><th>窗口极差</th><th>速度</th><th>力限</th><th>受力</th><th>温度</th></tr></thead><tbody id="control-review-body"></tbody></table></div>
+          <p id="control-review-result" class="control-message" role="status"></p>
+          <div id="control-recovery-actions" hidden>
+            <label class="control-session"><input id="control-recovery-ack" type="checkbox">已核对并处理现场异常，允许建立新基线并继续单通道诊断；不会重发旧命令。</label>
+            <button id="control-recover" disabled><i data-lucide="rotate-ccw"></i>恢复调试（不动作）</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <div id="experiments-panel" role="tabpanel" aria-labelledby="tab-experiments" hidden>
+    <section class="experiment" aria-labelledby="experiment-heading">
+      <div class="section-heading"><div><div class="eyebrow">MAPPING EXPERIMENT</div><h2 id="experiment-heading">通道对应实验</h2></div><span id="experiment-status" role="status">未采集基线</span></div>
+      <div class="experiment-controls">
+        <fieldset class="side-control"><legend>实验手</legend><div class="segmented"><label><input type="radio" name="side" value="left" checked><span>左手</span></label><label><input type="radio" name="side" value="right"><span>右手</span></label></div></fieldset>
+        <label>实际观察部位<select id="finger"><option>小拇指</option><option>无名指</option><option>中指</option><option>食指</option><option>拇指弯曲</option><option>拇指旋转</option><option>其他 / 不确定</option></select></label>
+        <label>变化阈值<input id="threshold" type="number" min="2" max="200" step="1" value="10"></label>
+        <div class="actions"><button id="baseline" disabled><i data-lucide="scan-line"></i>采集基线</button><button id="record" class="primary" disabled><i data-lucide="circle-dot"></i>开始记录</button><button id="stop" disabled><i data-lucide="square"></i>结束记录</button></div>
+      </div>
+      <div class="experiment-result"><div><span class="field-label">变化通道候选</span><strong id="candidate">尚无实验数据</strong><span id="result-detail">等待基线</span></div><div class="experiment-metrics"><div><span>记录时长</span><strong id="duration">00:00</strong></div><div><span>有效样本</span><strong id="sample-count">0</strong></div><div><span>基线噪声峰值</span><strong id="noise">—</strong></div></div></div>
+      <div class="peak-grid" id="peaks" aria-label="各通道相对基线最大变化"></div>
+      <div class="save-row"><label>人工判定<select id="confirmed"><option value="">未确认</option><option value="CH0">CH0</option><option value="CH1">CH1</option><option value="CH2">CH2</option><option value="CH3">CH3</option><option value="CH4">CH4</option><option value="CH5">CH5</option><option value="multiple">多通道 / 耦合</option><option value="none">未观察到变化</option></select></label><label class="note-label">现场备注<input id="note" maxlength="200" placeholder="选填"></label><button id="save" disabled><i data-lucide="bookmark-plus"></i>保存实验</button></div>
+    </section>
+
+    <section class="records" aria-labelledby="records-heading">
+      <div class="section-heading"><div><div class="eyebrow">EXPERIMENT LOG</div><h2 id="records-heading">实验记录 <span id="record-count">0</span></h2></div><div class="actions"><button id="export" disabled><i data-lucide="download"></i>导出 CSV</button><button id="clear" class="icon-button" title="清空本机实验记录" aria-label="清空本机实验记录" disabled><i data-lucide="trash-2"></i></button></div></div>
+      <div id="storage-status" role="status"></div>
+      <div class="records-scroll"><table><thead><tr><th>时间</th><th>手 / 实物部位</th><th>变化候选</th><th>人工判定</th><th>样本</th><th>状态 / 备注</th><th></th></tr></thead><tbody id="records-body"></tbody></table></div>
+      <div class="empty" id="empty-records"><i data-lucide="clipboard-list"></i><span>暂无实验记录</span></div>
+    </section>
+    </div>
+    <section id="gestures-panel" role="tabpanel" aria-labelledby="tab-gestures" hidden>
+      <div class="section-heading"><div><div class="eyebrow">GESTURE LIBRARY</div><h2>记录当前姿态</h2></div><span id="gesture-connection" role="status">等待反馈</span></div>
+      <p class="control-warning">采集与保存不动作；执行手势会同时下发六通道目标。保存的姿态及姿态间路径未经安全验证，执行前清空全手活动范围。勿强掰手指。</p>
+      <div class="gesture-capture-layout">
+        <form id="gesture-save-form" class="gesture-form">
+          <label>采集手<select id="gesture-side"><option value="left">左手 · 192.168.123.210</option><option value="right">右手 · 192.168.123.211</option></select></label>
+          <label>手势名称<input id="gesture-name" maxlength="60" required placeholder="例如：张开、杯子预抓取"></label>
+          <label>现场备注<textarea id="gesture-note" maxlength="200" rows="2" placeholder="选填"></textarea></label>
+          <div class="actions"><button id="gesture-capture" type="button" disabled><i data-lucide="camera"></i>采集当前姿态</button><button id="gesture-cancel" type="button" class="icon-button" title="停止姿态采集，不是急停" aria-label="停止姿态采集，不是急停" disabled><i data-lucide="square"></i></button></div>
+          <label class="gesture-ack"><input id="gesture-ack" type="checkbox" disabled>已目视核对采集时的姿态与名称相符；不代表动作可安全回放。</label>
+          <button id="gesture-save" type="submit" class="primary" disabled><i data-lucide="bookmark-plus"></i>保存姿态</button>
+        </form>
+        <div class="gesture-feedback">
+          <div class="section-heading"><h2>六通道快照</h2><span id="gesture-progress">0 / 10</span></div>
+          <div class="records-scroll"><table class="gesture-reading"><thead><tr><th>通道</th><th>在线值</th><th>采集值</th><th>最大偏差</th></tr></thead><tbody id="gesture-feedback-body"></tbody></table></div>
+          <p id="gesture-captured-at" class="gesture-meta">尚未采集</p>
+        </div>
+      </div>
+      <p id="gesture-message" class="control-message" role="status">尚未执行手势</p>
+      <section class="gesture-library" aria-labelledby="gesture-library-heading">
+        <div class="section-heading"><h2 id="gesture-library-heading">已保存手势 <span id="gesture-count">0</span></h2><div class="actions"><button id="gesture-import" type="button"><i data-lucide="upload"></i>导入 JSON</button><input id="gesture-import-file" type="file" accept=".json,application/json" hidden><button id="gesture-export" type="button" disabled><i data-lucide="download"></i>导出 JSON</button></div></div>
+        <div class="gesture-filters"><label>搜索<input id="gesture-search" type="search" placeholder="名称或备注"></label><label>手部<select id="gesture-filter-side"><option value="all">全部</option><option value="left">左手</option><option value="right">右手</option></select></label><span class="gesture-meta">本浏览器保存 · 最多 100 条 · 未验证回放</span></div>
+        <p id="gesture-execution-status" class="control-message" role="status">等待控制服务</p>
+        <button id="gesture-review" hidden><i data-lucide="scan-line"></i>只读核查</button>
+        <div class="records-scroll"><table class="gesture-list"><thead><tr><th>名称</th><th>手部</th><th>采集时间</th><th>备注</th><th>操作</th></tr></thead><tbody id="gesture-list-body"></tbody></table></div>
+        <div id="gesture-empty" class="empty"><i data-lucide="library"></i><span>暂无手势</span></div>
+        <div id="gesture-detail" class="gesture-detail" hidden><h3 id="gesture-detail-title"></h3><p id="gesture-detail-meta" class="gesture-meta"></p><div id="gesture-detail-values" class="control-targets"></div></div>
+      </section>
+    </section>
+    <section id="tasks-panel" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+      <div class="section-heading"><div><div class="eyebrow">GESTURE SEQUENCE</div><h2>手势任务编排</h2></div><span id="task-save-state" class="gesture-meta">未保存</span></div>
+      <p class="control-warning">任务会驱动真实设备。停止、离开此页或关闭调试模式仅取消后续任务，不是硬件急停。位置偏差只提示，不中断队列。</p>
+      <div class="task-toolbar">
+        <label>已保存任务<select id="task-select"><option value="">新任务</option></select></label>
+        <label class="task-name-label">任务名称<input id="task-name" maxlength="60" value="新任务"></label>
+        <label>执行模式<select id="task-mode"><option value="parallel">双轨并行</option><option value="serial">串行（原顺序）</option></select></label>
+        <div class="actions"><button id="task-new" class="icon-button" title="新建任务" aria-label="新建任务"><i data-lucide="file-plus-2"></i></button><button id="task-save" class="icon-button" title="保存任务" aria-label="保存任务"><i data-lucide="save"></i></button><button id="task-delete" class="icon-button" title="删除已保存任务" aria-label="删除已保存任务"><i data-lucide="trash-2"></i></button></div>
+      </div>
+      <div class="task-toolbar task-add-toolbar">
+        <label class="task-picker-label">手势<select id="task-gesture"><option value="">暂无手势</option></select></label>
+        <button id="task-add-gesture"><i data-lucide="plus"></i>添加手势</button>
+        <label>等待轨道<select id="task-wait-side"><option value="left">左手</option><option value="right">右手</option></select></label>
+        <button id="task-add-wait"><i data-lucide="timer"></i>添加等待</button>
+      </div>
+      <div id="task-nodes" class="task-tracks" aria-label="左右手任务轨道">
+        <section class="task-track" data-side="left" aria-labelledby="task-left-heading">
+          <div class="task-track-heading"><h3 id="task-left-heading">左手轨道 <span>L</span></h3><span id="task-track-progress-left">0 / 0</span><div class="actions"><button id="task-run-left" class="icon-button" title="执行左手轨道" aria-label="执行左手轨道" disabled><i data-lucide="play"></i></button><button id="task-stop-left" class="icon-button" title="停止左手后续节点" aria-label="停止左手后续节点" disabled><i data-lucide="square"></i></button></div></div>
+          <ol id="task-nodes-left" class="task-nodes" aria-label="左手时间线"></ol><p id="task-track-empty-left" class="gesture-meta">暂无左手节点</p>
+        </section>
+        <section class="task-track" data-side="right" aria-labelledby="task-right-heading">
+          <div class="task-track-heading"><h3 id="task-right-heading">右手轨道 <span>R</span></h3><span id="task-track-progress-right">0 / 0</span><div class="actions"><button id="task-run-right" class="icon-button" title="执行右手轨道" aria-label="执行右手轨道" disabled><i data-lucide="play"></i></button><button id="task-stop-right" class="icon-button" title="停止右手后续节点" aria-label="停止右手后续节点" disabled><i data-lucide="square"></i></button></div></div>
+          <ol id="task-nodes-right" class="task-nodes" aria-label="右手时间线"></ol><p id="task-track-empty-right" class="gesture-meta">暂无右手节点</p>
+        </section>
+      </div>
+      <div id="task-empty" class="empty"><i data-lucide="list-ordered"></i><span>暂无任务节点</span></div>
+      <div class="task-runbar"><button id="task-run" class="primary" disabled><i data-lucide="play"></i>执行任务</button><button id="task-stop" disabled><i data-lucide="square"></i>停止后续任务</button><span id="task-progress">0 / 0</span><progress id="task-progress-bar" max="1" value="0" aria-label="任务完成进度"></progress></div>
+      <p id="task-message" class="control-message" role="status">尚未执行任务</p>
+    </section>
+    <section id="connections-panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
+      <div class="section-heading"><h2>灵巧手连接</h2><button id="connection-reload" class="icon-button" title="重新读取已保存配置和网卡" aria-label="重新读取已保存配置和网卡"><i data-lucide="refresh-cw"></i></button></div>
+      <form id="connection-form">
+        <fieldset id="connection-fields" disabled>
+          <div class="connection-source"><label>电脑网卡 / 本机 IPv4<select id="connection-source" required></select></label><span id="connection-adapter" class="gesture-meta"></span></div>
+          <div class="connection-endpoints">
+            <section class="connection-endpoint" aria-labelledby="connection-left-title"><h3 id="connection-left-title">左手 <span>L</span></h3><label class="connection-enable"><input id="connection-left-enabled" type="checkbox" role="switch">启用</label><label>设备 IPv4<input id="connection-left-address" required maxlength="15" inputmode="decimal"></label><div class="connection-numbers"><label>TCP 端口<input id="connection-left-port" type="number" min="1" max="65535" required></label><label>Unit ID<input id="connection-left-unit" type="number" min="1" max="255" required></label></div><output id="connection-left-result" class="connection-result">尚未检测</output></section>
+            <section class="connection-endpoint" aria-labelledby="connection-right-title"><h3 id="connection-right-title">右手 <span>R</span></h3><label class="connection-enable"><input id="connection-right-enabled" type="checkbox" role="switch">启用</label><label>设备 IPv4<input id="connection-right-address" required maxlength="15" inputmode="decimal"></label><div class="connection-numbers"><label>TCP 端口<input id="connection-right-port" type="number" min="1" max="65535" required></label><label>Unit ID<input id="connection-right-unit" type="number" min="1" max="255" required></label></div><output id="connection-right-result" class="connection-result">尚未检测</output></section>
+          </div>
+        </fieldset>
+        <div class="actions connection-actions"><button id="connection-test" type="button" disabled><i data-lucide="scan-line"></i>只读检测</button><button id="connection-save" type="submit" class="primary" disabled><i data-lucide="save"></i>保存并应用</button></div>
+      </form>
+      <p id="connection-message" class="control-message" role="status">正在读取本机配置</p>
+    </section>
+    <footer><span>FC03 实时采集 · FC10 手动写入</span><span>手册名称为参考，非已验证映射</span><span id="last-update">等待数据</span></footer>
+  </main>
+  <dialog id="confirm-clear"><form method="dialog"><h2>清空本机实验记录？</h2><p>尚未导出的原始采样也会被删除。</p><div class="actions"><button value="cancel">取消</button><button value="confirm" class="danger">清空记录</button></div></form></dialog>
+  <dialog id="gesture-edit-dialog"><form id="gesture-edit-form" class="gesture-form"><h2>编辑手势信息</h2><label>名称<input id="gesture-edit-name" maxlength="60" required></label><label>备注<textarea id="gesture-edit-note" maxlength="200" rows="3"></textarea></label><p class="gesture-meta">原始采集数据保持不变。</p><div class="actions"><button id="gesture-edit-cancel" type="button">取消</button><button type="submit" class="primary">保存修改</button></div></form></dialog>
+  <dialog id="gesture-delete-dialog"><h2>删除这个手势？</h2><p id="gesture-delete-name"></p><div class="actions"><button id="gesture-delete-cancel" type="button">取消</button><button id="gesture-delete-confirm" type="button" class="danger">删除</button></div></dialog>
+</body>
+</html>

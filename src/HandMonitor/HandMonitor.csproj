@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="NModbus" Version="3.0.81" />
+    <Content Remove="logs/**;config/*.local.json;config/*.tmp;config/*.invalid-*" />
+    <Content Include="licenses/**" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

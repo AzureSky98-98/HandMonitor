@@ -1,0 +1,47 @@
+# 开发与测试
+
+## 结构
+
+- `src/HandMonitor/Program.cs`：本机 HTTP 服务、路由、采样和 Modbus 连接。
+- `src/HandMonitor/Connections.cs`：连接配置校验、原子替换保存、网卡枚举、只读检测。
+- `src/HandMonitor/Control.cs`：单次计划、每手执行互斥、双手并行、日志恢复和假设备回归。
+- `src/HandMonitor/wwwroot/`：原生 ES modules。`app.js` 负责采样/实验，`gestures.js` 负责手势与分页，`control-ui.js` 负责执行，`tasks.js` 负责双轨，`connections.js` 负责连接表单。
+
+服务只允许本机 Host。所有 POST 要求同源 Origin 和每次启动生成的随机 `X-Control-Token`；连接保存会轮换令牌并作废计划。它不是对恶意本机进程的隔离层，也不应反向代理暴露到公网。
+
+配置保存与诊断要求所有手部控制空闲，并持有双手采样锁。单手控制之间互斥，不同手可以并行。生产注入连接工厂时必须保留 250ms 观察间隔，假设备测试才使用零延迟。
+
+## 离线回归
+
+从仓库根目录运行：
+
+```powershell
+dotnet run --project .\src\HandMonitor\HandMonitor.csproj --configuration Debug --no-launch-profile -- --self-test
+```
+
+覆盖报文、参数、位置偏差提示、真正的双手并发、同手互斥、多个异常逐条恢复、交错日志恢复、配置校验及损坏备份，不使用实际设备或网络。
+
+## 浏览器回归
+
+仅开发者需要 Node.js（建议 22 或 24 LTS）。先启动页面服务，再在另一终端执行：
+
+```powershell
+npm ci
+npm run test:browser
+```
+
+Windows 默认使用已安装的 Edge；其他平台默认使用 Playwright Chromium，或 Windows 没有 Edge 时：
+
+```powershell
+npx playwright install chromium
+$env:BROWSER_CHANNEL = 'chromium'
+npm run test:browser
+```
+
+服务端口不是 8765 时设置 `$env:HAND_MONITOR_URL = 'http://127.0.0.1:8766'`。测试使用隔离浏览器存储，拦截全部状态、连接配置和控制 API，模拟双轨并发、等待、中止、偏差继续执行、只读检测及保存，不修改真实本机配置或设备。测试截图在 `artifacts/screenshots`。
+
+UI 测试不是硬件试动验证。更换型号、固件、控制方式或手部映射后，需要另行安排现场验收。
+
+## 资源与依赖
+
+NuGet：NModbus 3.0.81。开发测试：Playwright 1.56.1。页面图标使用本地 Lucide 0.468.0，许可证全文位于 `src/HandMonitor/wwwroot/lucide.LICENSE`。页面设备照片随静态目录发布；原始厂家 PDF、抓包和历史调试记录仅留在本机 `local/`，不随仓库上传。

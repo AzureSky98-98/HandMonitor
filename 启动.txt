@@ -1,0 +1,5 @@
+双击 start.cmd，或在仓库根目录运行：
+dotnet run --project .\src\HandMonitor\HandMonitor.csproj --configuration Release --no-launch-profile
+
+打开 http://127.0.0.1:8765/#connections
+新机器安装、网卡设置与连接排查请看根目录 README.md。

@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { chromium } from 'playwright';
+
+const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined), headless: true });
+const context = await browser.newContext({ viewport: { width: 1440, height: 1050 } });
+const page = await context.newPage();
+page.setDefaultTimeout(10000);
+const errors = [];
+page.on('pageerror', error => errors.push(error.message));
+const base = process.env.HAND_MONITOR_URL || 'http://127.0.0.1:8765';
+const state = { token: 'mock-only', locked: false, connected: true, reached: true, fail: false, delayPreview: false, delayExecute: false };
+let previewRelease;
+let executeRelease;
+const executeReleases = new Map();
+let nextId = 0;
+const plans = new Map();
+const requests = [];
+const configurationRequests = [];
+let settings = { sourceAddress: '192.168.123.100', adapterId: 'mock-adapter',
+  left: { enabled: true, address: '192.168.123.210', port: 6000, unitId: 255 },
+  right: { enabled: true, address: '192.168.123.211', port: 6000, unitId: 255 } };
+await context.route('**/api/connections**', async route => {
+  const path = new URL(route.request().url()).pathname;
+  configurationRequests.push(path);
+  if (path.endsWith('/test')) return route.fulfill({ json: { readOnly: true, results: [
+    { side: 'left', ok: true, message: 'TCP / Modbus 寄存器读取成功', angles: [1, 2, 3, 4, 5, 6], faults: [0, 0, 0, 0, 0, 0], hasDeviceFault: false },
+    { side: 'right', ok: false, stage: 'connection', message: '模拟连接超时' }
+  ] } });
+  if (path.endsWith('/save')) {
+    settings = route.request().postDataJSON(); state.token = 'mock-config-changed';
+    return route.fulfill({ json: { ok: true, message: '连接配置已应用；请重新开启调试模式' } });
+  }
+  return route.fulfill({ json: { settings, adapters: [{ id: 'mock-adapter', name: '以太网测试', description: '模拟网卡',
+    address: '192.168.123.100', mask: '255.255.255.0', up: true }] } });
+});
+const initialAngles = [500, 200, 300, 400, 500, 600];
+let angles = { left: [...initialAngles], right: [...initialAngles] };
+const storedPose = (id, side, name, values) => ({ id, side, name, note: '', createdAt: new Date().toISOString(), samples: Array.from({ length: 10 }, (_, index) => ({
+  sequence: index + 1, sampledAt: new Date(Date.now() + index).toISOString(), angles: values,
+  forces: [0, 0, 0, 0, 0, 0], currents: [0, 0, 0, 0, 0, 0], faultBytes: [0, 0, 0, 0, 0, 0]
+})) });
+const poses = [storedPose('open-right', 'right', '右手张开测试', [900, 800, 700, 600, 500, 400]),
+  storedPose('close-left', 'left', '左手收拢测试', [100, 200, 300, 400, 500, 600])];
+await context.addInitScript(({ poses }) => {
+  if (!localStorage.getItem('rh56-gesture-library-v1')) localStorage.setItem('rh56-gesture-library-v1', JSON.stringify({ schema: 'rh56-gestures', version: 1, records: poses }));
+}, { poses });
+await context.route('**/api/state', route => route.fulfill({ json: {
+  feedbackReadOnly: true, controlToken: state.token, control: { busy: false, locked: state.locked, reason: state.locked ? '实际受力超过当前力限标度' : null },
+  hands: ['left', 'right'].map(id => ({ id, address: id === 'left' ? '192.168.123.210' : '192.168.123.211', connected: state.connected,
+    sequence: Date.now(), sampledAt: new Date().toISOString(), angles: angles[id], forces: [0, 0, 0, 0, 0, 0], currents: [0, 0, 0, 0, 0, 0], faultBytes: [0, 0, 0, 0, 0, 0] }))
+} }));
+await context.route('**/api/control/**', async route => {
+  const path = new URL(route.request().url()).pathname;
+  const body = route.request().postDataJSON(); requests.push({ path, body });
+  if (path.endsWith('/review')) return route.fulfill({ json: {
+    id: 'review-only', side: body.side, samples: 10, spread: [0, 0, 0, 0, 0, 0], canRecover: true, expiresAt: new Date(Date.now() + 60000).toISOString(),
+    snapshot: { angles: angles[body.side], targets: angles[body.side], speeds: [50, 50, 50, 50, 50, 50], limits: [700, 700, 700, 700, 700, 700], forces: [0, 0, 0, 0, 0, 0], temperatures: [30, 30, 30, 30, 30, 30] }
+  } });
+  if (path.endsWith('/preview')) {
+    const id = String(++nextId); plans.set(id, body);
+    if (state.delayPreview) await new Promise(resolve => { previewRelease = resolve; });
+    return route.fulfill({ json: { id, side: body.side, kind: body.kind } });
+  }
+  if (path.endsWith('/execute')) {
+    const plan = plans.get(body.id); assert.ok(plan, 'Execution requires a fresh preview'); plans.delete(body.id);
+    if (state.delayExecute) await new Promise(resolve => { executeRelease = resolve; });
+    if (state.holdExecutions) await new Promise(resolve => executeReleases.set(plan.side, resolve));
+    if (state.fail || state.failSide === plan.side) return route.fulfill({ status: 409, json: { error: '模拟写后故障', mayHaveWritten: true } });
+    angles[plan.side] = plan.angles || [...initialAngles];
+    return route.fulfill({ json: { ok: true, side: plan.side, reached: state.reached, angles: angles[plan.side], message: state.reached ? '模拟到位' : '模拟反馈稳定但未到目标' } });
+  }
+  throw new Error(`Unexpected control request: ${path}`);
+});
+function executions() { return requests.filter(item => item.path.endsWith('/execute')); }
+function previews() { return requests.filter(item => item.path.endsWith('/preview')); }
+async function ready(selector) { await page.locator(`${selector}:not([disabled])`).waitFor(); }
+async function until(condition) {
+  const deadline = Date.now() + 10000;
+  while (!condition()) { if (Date.now() > deadline) throw new Error('Mock request timeout'); await new Promise(resolve => setTimeout(resolve, 20)); }
+}
+async function waitRequests(count) { await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('任务完成')); assert.equal(executions().length, count); }
+async function reset() {
+  state.token = 'mock-only'; state.connected = true; state.locked = false; state.reached = true; state.fail = false; state.delayPreview = false; state.delayExecute = false;
+  state.holdExecutions = false; state.failSide = null; executeReleases.clear();
+  requests.length = 0; plans.clear(); previewRelease = null; executeRelease = null;
+  await page.reload(); await page.locator('#tab-tasks').click(); await page.locator('#control-debug-mode').check();
+  await page.locator('#task-select').selectOption({ label: '双手任务测试' }); await ready('#task-run');
+}
+try {
+  await page.goto(`${base}/#gestures`);
+  await page.locator('[aria-label="执行 右手张开测试"]').waitFor();
+  assert.equal(await page.locator('[aria-label="执行 右手张开测试"]').isDisabled(), true);
+  await page.waitForFunction(() => document.querySelector('#gesture-execution-status').textContent.includes('调试模式未开启'));
+  state.locked = true;
+  await page.waitForFunction(() => document.querySelector('#gesture-execution-status').textContent.includes('实际受力超过当前力限标度'));
+  assert.equal(await page.locator('[aria-label="执行 右手张开测试"]').isDisabled(), true);
+  await page.locator('#gesture-review').click();
+  await page.locator('#control-review-panel').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#control-diagnostics').getAttribute('open'), '');
+  assert.deepEqual(requests.map(request => request.path), ['/api/control/review']);
+  assert.equal(executions().length, 0);
+  state.locked = false; requests.length = 0;
+  await page.locator('#tab-gestures').click();
+  await page.waitForFunction(() => document.querySelector('#gesture-review').hidden);
+  console.log('PASS visible disabled reasons and review shortcut without execute or recover');
+  await page.locator('#control-debug-mode').check(); await ready('[aria-label="执行 右手张开测试"]');
+  await page.locator('[aria-label="执行 右手张开测试"]').click();
+  await page.waitForFunction(() => document.querySelector('#gesture-message').textContent.includes('执行完成'));
+  assert.equal(executions().length, 1); assert.equal(previews()[0].body.kind, 'pose'); assert.equal(previews()[0].body.side, 'right');
+  assert.deepEqual(previews()[0].body.angles, poses[0].samples[0].angles);
+  console.log('PASS single saved gesture executes one six-channel pose');
+  requests.length = 0;
+  await page.locator('[aria-label="加入任务 右手张开测试"]').click();
+  await page.locator('#tasks-panel').waitFor({ state: 'visible' });
+  await page.locator('#task-mode').selectOption('serial');
+  await page.locator('#task-wait-side').selectOption('right');
+  await page.locator('#task-add-wait').click();
+  await page.locator('[aria-label="右手节点 2 等待秒数"]').fill('0.1'); await page.locator('[aria-label="右手节点 2 等待秒数"]').press('Tab');
+  await page.locator('#task-gesture').selectOption('close-left'); await page.locator('#task-add-gesture').click();
+  const grip = await page.locator('#task-nodes-right .task-grip').nth(1).boundingBox();
+  const first = await page.locator('#task-nodes-right .task-node').first().boundingBox();
+  await page.mouse.move(grip.x + 15, grip.y + 15); await page.mouse.down();
+  await page.mouse.move(first.x + 18, first.y + 20, { steps: 12 }); await page.mouse.up();
+  assert.match(await page.locator('#task-nodes-right .task-node-content strong').first().textContent(), /等待/);
+  await page.locator('[aria-label="后移右手节点 1"]').click();
+  assert.match(await page.locator('#task-nodes-right .task-node-content strong').first().textContent(), /右手/);
+  await page.locator('#task-name').fill('双手任务测试'); await page.locator('#task-save').click();
+  assert.equal(await page.locator('#task-save-state').textContent(), '已保存');
+  await page.reload(); await page.locator('#task-select').selectOption({ label: '双手任务测试' });
+  assert.equal(await page.locator('.task-node').count(), 3); assert.equal(await page.locator('#control-debug-mode').isChecked(), false);
+  assert.equal(requests.length, 0, 'Editing, sorting and saving must not issue control requests');
+  await page.locator('#control-debug-mode').check(); await ready('#task-run');
+  await page.locator('#task-run').dblclick(); await waitRequests(2);
+  assert.deepEqual(previews().map(item => item.body.side), ['right', 'left']);
+  assert.equal(await page.locator('#task-progress').textContent(), '3 / 3');
+  console.log('PASS pointer drag, keyboard move, persistence, sequential sides, wait and duplicate-click guard');
+
+  await reset(); state.delayPreview = true;
+  await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-stop').disabled === false);
+  await until(() => previewRelease);
+  await page.locator('#task-stop').click(); state.delayPreview = false; previewRelease();
+  await ready('#task-run'); assert.equal(executions().length, 0);
+  console.log('PASS stopping pending preview sends no angle');
+
+  await reset(); state.delayExecute = true;
+  await page.locator('#task-run').click();
+  await until(() => executeRelease);
+  await page.locator('#task-stop').click(); state.delayExecute = false; executeRelease();
+  await ready('#task-run'); assert.equal(executions().length, 1); assert.equal(previews().length, 1);
+  console.log('PASS stopping active command cancels remaining nodes');
+
+  await reset(); state.reached = false; await page.locator('#task-run').click();
+  await waitRequests(2);
+  assert.equal(await page.locator('.task-node[data-phase=warning]').count(), 2);
+  assert.equal(await page.locator('#task-progress').textContent(), '3 / 3');
+  assert.match(await page.locator('#task-message').textContent(), /2 项有反馈偏差/);
+  await ready('#task-run');
+  console.log('PASS target deviation reports warnings and continues every remaining node without lock');
+
+  await reset(); state.fail = true; await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('模拟写后故障'));
+  assert.equal(executions().length, 1); assert.equal(await page.locator('#task-run').isDisabled(), true);
+  console.log('PASS uncertain write stops queue and blocks another execution');
+
+  for (const cancel of ['tab', 'mode', 'token', 'offline', 'hidden']) {
+    await reset(); state.delayPreview = true; await page.locator('#task-run').click();
+    await until(() => previewRelease);
+    if (cancel === 'tab') await page.locator('#tab-monitor').click();
+    if (cancel === 'mode') await page.locator('#control-debug-mode').uncheck();
+    if (cancel === 'token') { state.token = 'changed'; await page.waitForTimeout(400); }
+    if (cancel === 'offline') { state.connected = false; await page.waitForTimeout(400); }
+    if (cancel === 'hidden') await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); });
+    state.delayPreview = false; previewRelease();
+    await page.waitForFunction(() => document.querySelector('#task-stop').disabled);
+    assert.equal(executions().length, 0);
+  }
+  console.log('PASS tab, mode, service token, disconnection and background cancel pending writes');
+
+  await reset();
+  await page.locator('[aria-label="前移右手节点 2"]').click();
+  await page.locator('[aria-label="右手节点 1 等待秒数"]').fill('300'); await page.locator('[aria-label="右手节点 1 等待秒数"]').press('Tab');
+  await page.locator('#task-save').click(); await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('等待 300'));
+  await page.locator('#task-stop').click(); await ready('#task-run'); assert.equal(executions().length, 0);
+  await page.locator('[aria-label="右手节点 1 等待秒数"]').fill('0.1'); await page.locator('[aria-label="右手节点 1 等待秒数"]').press('Tab');
+  await page.locator('[aria-label="后移右手节点 1"]').click(); await page.locator('#task-save').click();
+  console.log('PASS stopping during a wait sends no subsequent gesture');
+
+  await reset();
+  await page.locator('#task-mode').selectOption('parallel');
+  await page.locator('[aria-label="复制左手节点 1"]').click(); await page.locator('[aria-label="复制右手节点 1"]').click();
+  await page.locator('#task-save').click();
+  state.holdExecutions = true; await page.locator('#task-run').click();
+  await until(() => executeReleases.size === 2);
+  assert.equal(executions().length, 2, 'Both hands must begin before either completes');
+  state.holdExecutions = false; executeReleases.get('left')();
+  await until(() => previews().filter(request => request.body.side === 'left').length === 2);
+  assert.equal(previews().filter(request => request.body.side === 'right').length, 1, 'Same hand cannot overlap');
+  assert.equal(await page.locator('#task-run').isDisabled(), true, 'Other hand still owns execution');
+  executeReleases.get('right')(); await waitRequests(4);
+  assert.equal(await page.locator('#task-track-progress-left').textContent(), '2 / 2');
+  assert.equal(await page.locator('#task-track-progress-right').textContent(), '3 / 3');
+  console.log('PASS both hands start concurrently, independent progress and same-hand sequential execution');
+
+  await reset(); await page.locator('#task-run-left').click(); await waitRequests(2);
+  assert.ok(previews().every(request => request.body.side === 'left'));
+  console.log('PASS single-track execution leaves the other hand untouched');
+
+  await reset(); await page.locator('#task-wait-side').selectOption('left'); await page.locator('#task-add-wait').click();
+  await page.locator('[aria-label="前移左手节点 3"]').click(); await page.locator('[aria-label="前移左手节点 2"]').click();
+  await page.locator('[aria-label="左手节点 1 等待秒数"]').fill('300'); await page.locator('[aria-label="左手节点 1 等待秒数"]').press('Tab');
+  await page.locator('#task-save').click(); await page.locator('#task-run').click();
+  await page.waitForFunction(() => document.querySelector('#task-track-progress-right').textContent === '3 / 3');
+  assert.ok(previews().every(request => request.body.side === 'right'));
+  await page.locator('#task-stop-left').click(); await ready('#task-run');
+  assert.equal(executions().length, 2);
+  await page.locator('[aria-label="删除左手节点 1"]').click(); await page.locator('#task-save').click();
+  console.log('PASS left wait does not delay right, and stopping left does not cancel right');
+
+  await reset(); state.holdExecutions = true; await page.locator('#task-run').click(); await until(() => executeReleases.size === 2);
+  await page.locator('#task-stop').click(); state.holdExecutions = false; executeReleases.get('left')();
+  await page.waitForFunction(() => document.querySelector('#task-nodes-left [data-phase=done]'));
+  assert.equal(await page.locator('#task-run').isDisabled(), true);
+  executeReleases.get('right')(); await ready('#task-run'); assert.equal(executions().length, 2);
+  console.log('PASS stop-all waits for both inflight commands and cancels all remaining nodes');
+
+  await reset(); state.holdExecutions = true; state.failSide = 'left'; await page.locator('#task-run').click(); await until(() => executeReleases.size === 2);
+  state.holdExecutions = false; executeReleases.get('left')();
+  await page.waitForTimeout(100); assert.equal(await page.locator('#task-run').isDisabled(), true);
+  executeReleases.get('right')(); await page.waitForFunction(() => document.querySelector('#task-stop').disabled);
+  assert.equal(executions().length, 2); assert.equal(await page.locator('#task-run').isDisabled(), true);
+  console.log('PASS one lane failure cancels both futures without releasing busy before peer completion');
+
+  await reset();
+  const saved = await page.evaluate(() => localStorage.getItem('rh56-task-library-v1'));
+  await page.evaluate(() => {
+    const old = { id: 'legacy', name: '旧任务', nodes: [
+      { id: 'legacy-right', kind: 'gesture', gestureId: 'open-right' }, { id: 'legacy-wait', kind: 'wait', seconds: 0.1 },
+      { id: 'legacy-left', kind: 'gesture', gestureId: 'close-left' }
+    ] };
+    localStorage.setItem('rh56-task-library-v1', JSON.stringify({ version: 1, tasks: [old] }));
+  });
+  await page.reload(); await page.locator('#task-select').selectOption('legacy');
+  assert.equal(await page.locator('#task-mode').inputValue(), 'serial');
+  assert.equal(await page.locator('#task-nodes-right .task-node').count(), 2);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-task-library-v1')).version), 1, 'Migration must not overwrite on load');
+  await page.locator('#control-debug-mode').check(); requests.length = 0; await ready('#task-run'); await page.locator('#task-run').click(); await waitRequests(2);
+  assert.deepEqual(previews().map(request => request.body.side), ['right', 'left']);
+  await page.evaluate(saved => localStorage.setItem('rh56-task-library-v1', saved), saved);
+  console.log('PASS legacy tasks retain serial order and original storage until explicitly saved');
+
+  await reset();
+  await page.locator('#tab-connections').click(); await ready('#connection-test');
+  assert.equal(await page.locator('#connection-left-address').inputValue(), '192.168.123.210');
+  await page.locator('#connection-left-port').fill('0');
+  await page.locator('#connection-save').click();
+  assert.equal(configurationRequests.filter(path => path.endsWith('/save')).length, 0);
+  await page.locator('#connection-left-port').fill('6000');
+  await page.locator('#connection-test').click();
+  await page.waitForFunction(() => document.querySelector('#connection-message').textContent.includes('检测完成'));
+  assert.match(await page.locator('#connection-left-result').textContent(), /Modbus/);
+  assert.match(await page.locator('#connection-right-result').textContent(), /模拟连接超时/);
+  assert.equal(executions().length, 0);
+  await page.locator('#connection-right-enabled').uncheck();
+  await page.locator('#connection-save').click();
+  await page.waitForFunction(() => document.querySelector('#connection-message').textContent.includes('已应用'));
+  assert.equal(settings.right.enabled, false);
+  assert.equal(await page.locator('#control-debug-mode').isChecked(), false);
+  await page.locator('#connection-reload').click(); await ready('#connection-test');
+  assert.equal(await page.locator('#connection-right-enabled').isChecked(), false);
+  assert.equal(executions().length, 0);
+  console.log('PASS connection configuration, HTML validation, read-only diagnosis, independent failures, save/reload, debug mode off; no device writes');
+  const screenshots = join('artifacts', 'screenshots'); await mkdir(screenshots, { recursive: true });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 1050 });
+    for (const tab of ['monitor', 'control', 'experiments', 'gestures', 'tasks', 'connections']) {
+      await page.locator(`#tab-${tab}`).click();
+      assert.equal(await page.locator('[role=tabpanel]:visible').count(), 1);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${width} ${tab} overflow`);
+    }
+    await page.screenshot({ path: join(screenshots, `connections-${width}.png`), fullPage: true });
+  }
+  await page.locator('#tab-gestures').click();
+  const gestureStorage = await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-gesture-library-v1')));
+  assert.equal(gestureStorage.records.length, 2);
+  await page.locator('[aria-label="删除 右手张开测试"]').click(); await page.locator('#gesture-delete-confirm').click();
+  await page.locator('#tab-tasks').click();
+  assert.match(await page.locator('#task-nodes-right .task-node-content strong').first().textContent(), /缺失/);
+  assert.equal(await page.locator('#task-run').isDisabled(), true);
+  assert.deepEqual(errors, []);
+  console.log(`PASS six tabs, 390/1440 layouts, missing gesture blocks run; screenshots: ${screenshots}`);
+  console.log('ALL PASS. All control requests intercepted; isolated browser storage discarded.');
+} finally { await context.close(); await browser.close(); }

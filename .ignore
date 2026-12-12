@@ -1,0 +1,10 @@
+local/
+/hand-monitor/
+artifacts/
+node_modules/
+**/bin/
+**/obj/
+**/logs/
+**/config/*.local.json
+**/config/*.tmp
+**/config/*.invalid-*
