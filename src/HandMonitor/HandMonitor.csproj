@@ -6,7 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NModbus" Version="3.0.81" />
-    <Content Remove="logs/**;config/*.local.json;config/*.tmp;config/*.invalid-*" />
+    <Content Remove="logs/**;data/**;config/*.local.json;config/*.tmp;config/*.invalid-*" />
     <Content Include="licenses/**" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

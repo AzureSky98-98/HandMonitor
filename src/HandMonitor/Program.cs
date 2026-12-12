@@ -9,6 +9,7 @@ if (args.Contains("--self-test"))
     ControlRules.SelfTest();
     ConnectionStore.SelfTest();
     ServerAccess.SelfTest();
+    SharedLibrary.SelfTest();
     await ManualControl.SelfTestAsync();
     return;
 }
@@ -16,6 +17,7 @@ if (args.Contains("--self-test"))
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls(ServerAccess.ValidateListenUrl(builder.Configuration["urls"] ?? "http://0.0.0.0:8765"));
 builder.Services.AddSingleton(new ConnectionStore(Path.Combine(builder.Environment.ContentRootPath, "config")));
+builder.Services.AddSingleton(_ => new SharedLibrary(Path.Combine(builder.Environment.ContentRootPath, "data")));
 builder.Services.AddSingleton<HandSampler>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<HandSampler>());
 builder.Services.AddSingleton(provider => new ManualControl(Path.Combine(builder.Environment.ContentRootPath, "logs"),
@@ -36,6 +38,22 @@ app.Use(async (context, next) =>
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.MapGet("/api/library", (SharedLibrary library) =>
+{
+    try { return Results.Ok(library.Read()); }
+    catch { return Results.Json(new { error = "共享库读取失败，已禁止覆盖；请检查服务器 data/library.json 及备份" }, statusCode: 503); }
+});
+app.MapPost("/api/library/save", (LibrarySave request, SharedLibrary library) =>
+{
+    try { return Results.Ok(library.Save(request)); }
+    catch (LibraryConflictException exception) { return Results.Json(new { error = exception.Message }, statusCode: 409); }
+    catch (Exception exception) { return Results.Json(new { error = "共享库保存失败：" + exception.GetBaseException().Message }, statusCode: 400); }
+});
+app.MapPost("/api/library/migrate", (LibraryMigration request, SharedLibrary library) =>
+{
+    try { return Results.Ok(library.Migrate(request)); }
+    catch (Exception exception) { return Results.Json(new { error = "旧数据迁移失败，浏览器原数据未删除：" + exception.GetBaseException().Message }, statusCode: 400); }
+});
 app.MapGet("/api/connections", (ConnectionStore connections) => new
 {
     settings = connections.Current, adapters = ConnectionStore.Adapters(), error = connections.LoadError

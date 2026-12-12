@@ -1,14 +1,16 @@
-import { getGestures } from './gestures.js';
+import { getGestures, gesturesReady } from './gestures.js';
+import { sharedLibraryReady, getLibrary, saveLibrary, newId } from './shared-library.js';
 import { runGestureTasks, gestureBlockReason, controlIsBusy } from './control-ui.js';
 
 const element = id => document.getElementById(id);
-const storageKey = 'rh56-task-library-v1';
 const sideNames = { left: '左手', right: '右手' };
 const phaseNames = { pending: '待执行', running: '执行中', done: '已完成', warning: '有偏差', failed: '已停止' };
 let library = [];
 let draft = { id: '', name: '新任务', mode: 'parallel', nodes: [] };
 let dirty = false;
-let healthy = true;
+let healthy = false;
+let saving = false;
+let loaded = false;
 let controller = null;
 let laneControllers = {};
 let runningSides = new Set();
@@ -46,26 +48,31 @@ function validateTask(task) {
   }
   return clean;
 }
-function load() {
-  try {
-    const text = localStorage.getItem(storageKey);
-    if (!text) { library = []; return; }
-    const data = JSON.parse(text);
-    if (![1, 2].includes(data.version) || !Array.isArray(data.tasks) || data.tasks.length > 30) throw new Error('任务库格式错误');
-    library = data.tasks.map(validateTask);
-    if (new Set(library.map(task => task.id)).size !== library.length) throw new Error('任务 ID 重复');
-  } catch (error) { healthy = false; message(`读取失败，禁止覆盖：${error.message}`, true); }
+function parseTasks(data) {
+  if (![1, 2].includes(data.version) || !Array.isArray(data.tasks) || data.tasks.length > 30) throw new Error('任务库格式错误');
+  const result = data.tasks.map(validateTask);
+  if (new Set(result.map(task => task.id)).size !== result.length) throw new Error('任务 ID 重复');
+  return result;
 }
-function persist(next) {
-  if (!healthy) return false;
+async function load() {
+  try {
+    await sharedLibraryReady; await gesturesReady;
+    library = parseTasks(getLibrary().tasks); healthy = true; loaded = true;
+  } catch (error) { healthy = false; message(`读取失败，禁止覆盖：${error.message}`, true); }
+  updateLibraryControls(); render();
+}
+async function persist(next) {
+  if (!healthy || saving) return false;
+  saving = true; updateControls();
   try {
     if (next.length > 30) throw new Error('最多保存 30 个任务');
-    localStorage.setItem(storageKey, JSON.stringify({ version: 2, tasks: next }));
+    await saveLibrary('tasks', { version: 2, tasks: next });
     library = next; return true;
-  } catch (error) { message(`保存失败：${error.message}`, true); return false; }
+  } catch (error) { healthy = false; message(`保存失败，草稿保留：${error.message}`, true); return false; }
+  finally { saving = false; updateControls(); }
 }
 function changed() { dirty = true; phases.clear(); completed = 0; render(); }
-function editable() { return !controller && !controlIsBusy(); }
+function editable() { return loaded && !saving && !controller && !controlIsBusy(); }
 function button(icon, label, action) {
   const result = document.createElement('button'); result.type = 'button'; result.className = 'icon-button'; result.title = label; result.setAttribute('aria-label', label);
   const symbol = document.createElement('i'); symbol.dataset.lucide = icon; result.append(symbol); result.addEventListener('click', action); return result;
@@ -80,7 +87,7 @@ function move(id, index) {
 }
 function addGesture(id) {
   if (!editable() || draft.nodes.length >= 100 || !getGestures().some(gesture => gesture.id === id)) return;
-  draft.nodes.push({ id: crypto.randomUUID(), kind: 'gesture', gestureId: id, side: getGestures().find(gesture => gesture.id === id).side }); changed();
+  draft.nodes.push({ id: newId(), kind: 'gesture', gestureId: id, side: getGestures().find(gesture => gesture.id === id).side }); changed();
 }
 function updateLibraryControls() {
   const select = element('task-select'); select.replaceChildren(new Option('新任务', ''));
@@ -173,7 +180,7 @@ function render() {
     const actions = document.createElement('div'); actions.className = 'actions';
     const up = button('arrow-left', `前移${nodeLabel}`, () => move(node.id, indices[laneIndex - 1])); up.dataset.edge = String(laneIndex === 0);
     const down = button('arrow-right', `后移${nodeLabel}`, () => move(node.id, indices[laneIndex + 1])); down.dataset.edge = String(laneIndex === indices.length - 1);
-    const copy = button('copy', `复制${nodeLabel}`, () => { if (editable() && draft.nodes.length < 100) { draft.nodes.splice(index + 1, 0, { ...node, id: crypto.randomUUID() }); changed(); } });
+    const copy = button('copy', `复制${nodeLabel}`, () => { if (editable() && draft.nodes.length < 100) { draft.nodes.splice(index + 1, 0, { ...node, id: newId() }); changed(); } });
     const remove = button('trash-2', `删除${nodeLabel}`, () => { if (editable()) { draft.nodes.splice(index, 1); changed(); } });
     actions.append(up, down, copy, remove); row.append(grip, ordinal, content, status, actions); list.append(row);
   }
@@ -184,14 +191,14 @@ element('task-name').addEventListener('input', event => { draft.name = event.tar
 element('task-gesture').addEventListener('change', updateControls);
 element('task-mode').addEventListener('change', event => { draft.mode = event.target.value; changed(); });
 element('task-add-gesture').addEventListener('click', () => addGesture(element('task-gesture').value));
-element('task-add-wait').addEventListener('click', () => { if (editable() && draft.nodes.length < 100) { draft.nodes.push({ id: crypto.randomUUID(), kind: 'wait', seconds: 1, side: element('task-wait-side').value }); changed(); } });
+element('task-add-wait').addEventListener('click', () => { if (editable() && draft.nodes.length < 100) { draft.nodes.push({ id: newId(), kind: 'wait', seconds: 1, side: element('task-wait-side').value }); changed(); } });
 window.addEventListener('task-add-gesture', event => { addGesture(event.detail.id); location.hash = 'tasks'; });
-element('task-save').addEventListener('click', () => {
+element('task-save').addEventListener('click', async () => {
   if (element('task-save').disabled) return;
   try {
-    const task = validateTask({ ...draft, id: draft.id || crypto.randomUUID(), name: draft.name.trim() });
+    const task = validateTask({ ...draft, id: draft.id || newId(), name: draft.name.trim() });
     const next = library.filter(item => item.id !== task.id); next.push(task);
-    if (persist(next)) { draft = structuredClone(task); dirty = false; updateLibraryControls(); render(); message('任务已保存'); }
+    if (await persist(next)) { draft = structuredClone(task); dirty = false; updateLibraryControls(); render(); message('任务已保存到共享库'); }
   } catch (error) { message(error.message, true); }
 });
 function replaceDraft(next) {
@@ -203,9 +210,9 @@ function replaceDraft(next) {
 }
 element('task-new').addEventListener('click', () => replaceDraft({ id: '', name: '新任务', mode: 'parallel', nodes: [] }));
 element('task-select').addEventListener('change', event => replaceDraft(library.find(task => task.id === event.target.value) || { id: '', name: '新任务', mode: 'parallel', nodes: [] }));
-element('task-delete').addEventListener('click', () => {
+element('task-delete').addEventListener('click', async () => {
   if (element('task-delete').disabled || !confirm(`删除任务“${draft.name}”？`)) return;
-  if (persist(library.filter(task => task.id !== draft.id))) { dirty = false; replaceDraft({ id: '', name: '新任务', mode: 'parallel', nodes: [] }); }
+  if (await persist(library.filter(task => task.id !== draft.id))) { dirty = false; replaceDraft({ id: '', name: '新任务', mode: 'parallel', nodes: [] }); }
 });
 async function run(side = null) {
   if (element(side ? `task-run-${side}` : 'task-run').disabled) return;
@@ -235,8 +242,20 @@ for (const side of ['left', 'right']) {
 element('task-stop').addEventListener('click', () => { controller?.abort(); message('已请求停止后续任务；当前已发送的动作不会被撤销'); updateControls(); });
 window.addEventListener('control-ui-change', updateControls);
 window.addEventListener('gesture-library-change', () => { updateLibraryControls(); render(); });
-window.addEventListener('storage', event => {
-  if (event.key === storageKey || event.key === null) { healthy = false; message('任务库已在另一页面变化，请刷新后再保存，避免覆盖。', true); updateControls(); }
+window.addEventListener('shared-library-change', event => {
+  if (!loaded || !event.detail.changed.includes('tasks')) return;
+  if (event.detail.source === 'remote' && (dirty || controller)) {
+    healthy = false; message('共享任务已在其他页面变化，当前草稿保留；请刷新后重新核对再保存。', true); updateControls(); return;
+  }
+  try {
+    library = parseTasks(getLibrary().tasks);
+    if (!dirty && !controller && !saving && draft.id) {
+      draft = structuredClone(library.find(task => task.id === draft.id) || { id: '', name: '新任务', mode: 'parallel', nodes: [] });
+      element('task-name').value = draft.name; element('task-mode').value = draft.mode;
+    }
+    updateLibraryControls(); render();
+  } catch (error) { healthy = false; message(error.message, true); updateControls(); }
 });
+window.addEventListener('shared-library-error', event => { healthy = false; message(`共享库同步失败，请刷新后再保存：${event.detail}`, true); updateControls(); });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 load(); updateLibraryControls(); render();

@@ -1,8 +1,8 @@
 import { capturePose } from './analysis.js';
+import { sharedLibraryReady, getLibrary, saveLibrary, newId } from './shared-library.js';
 import { runGestureTasks, gestureBlockReason, controlIsBusy, controlNeedsReview } from './control-ui.js';
 
 const element = id => document.getElementById(id);
-const storageKey = 'rh56-gesture-library-v1';
 const sideNames = { left: '左手', right: '右手' };
 const tabs = ['monitor', 'control', 'experiments', 'gestures', 'tasks', 'connections'];
 const tabTitles = { monitor: '实时监测', control: '角度控制', experiments: '通道实验与记录', gestures: '自定义手势库', tasks: '手势任务编排', connections: '连接配置' };
@@ -11,7 +11,9 @@ let feedback = null;
 let capture = null;
 let draft = null;
 let records = [];
-let storageHealthy = true;
+let storageHealthy = false;
+let saving = false;
+let loaded = false;
 let selectedId = null;
 let editingId = null;
 let deletingId = null;
@@ -51,17 +53,23 @@ function parseLibrary(text) {
 }
 function serialize(items) { return JSON.stringify({ schema: 'rh56-gestures', version: 1, records: items }, null, 2); }
 export function getGestures() { return structuredClone(records); }
-function load() {
-  try { const text = localStorage.getItem(storageKey); records = text ? parseLibrary(text) : []; storageHealthy = true; }
-  catch { storageHealthy = false; message('本机手势库读取失败，已禁止覆盖。请先备份浏览器中的原始数据。', true); }
+async function load() {
+  try {
+    await sharedLibraryReady;
+    records = parseLibrary(JSON.stringify(getLibrary().gestures)); storageHealthy = true; loaded = true;
+    message('共享手势库已同步，原浏览器数据保留为迁移备份');
+  } catch (error) { storageHealthy = false; message(`共享库不可用，原有数据未删除：${error.message}`, true); }
+  renderLibrary(); renderCapture(); window.dispatchEvent(new Event('gesture-library-change'));
 }
-function persist(next) {
-  if (!storageHealthy) { message('存储异常，禁止覆盖原始记录。', true); return false; }
+async function persist(next) {
+  if (!storageHealthy || saving) { message('共享库不可写或正在保存，请稍后重试。', true); return false; }
+  saving = true; renderCapture();
   try {
     if (next.length > 100) throw new Error('最多保存 100 条，请先导出并删除不需要的记录');
-    localStorage.setItem(storageKey, serialize(next));
+    await saveLibrary('gestures', JSON.parse(serialize(next)));
     records = next; renderLibrary(); window.dispatchEvent(new Event('gesture-library-change')); return true;
-  } catch (error) { message(`保存失败：${error.message}`, true); return false; }
+  } catch (error) { storageHealthy = false; message(`保存失败，原数据和草稿保留：${error.message}`, true); return false; }
+  finally { saving = false; renderCapture(); }
 }
 function selectTab(name, focus = false) {
   for (const tab of tabs) {
@@ -99,7 +107,7 @@ function renderCapture() {
   element('gesture-side').disabled = Boolean(capture);
   element('gesture-progress').textContent = `${capture?.samples.length ?? (draft ? 10 : 0)} / 10`;
   element('gesture-ack').disabled = !draft || Boolean(capture);
-  element('gesture-save').disabled = !draft || Boolean(capture) || !element('gesture-ack').checked || !element('gesture-name').value.trim() || !storageHealthy || records.length >= 100;
+  element('gesture-save').disabled = saving || !draft || Boolean(capture) || !element('gesture-ack').checked || !element('gesture-name').value.trim() || !storageHealthy || records.length >= 100;
   element('gesture-captured-at').textContent = draft ? `${sideNames[draft.side]} · ${new Date(draft.capturedAt).toLocaleString('zh-CN')} · 快照，不随当前姿态更新` : '尚未采集';
   const body = element('gesture-feedback-body');
   body.replaceChildren();
@@ -121,13 +129,13 @@ element('gesture-capture').addEventListener('click', () => {
 element('gesture-cancel').addEventListener('click', () => stopCapture('姿态采集已取消，未发送设备命令。'));
 element('gesture-side').addEventListener('change', () => { draft = null; element('gesture-ack').checked = false; renderCapture(); });
 for (const id of ['gesture-name', 'gesture-ack']) element(id).addEventListener('input', renderCapture);
-element('gesture-save-form').addEventListener('submit', event => {
+element('gesture-save-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (element('gesture-save').disabled || !draft) return;
   let record;
-  try { record = cleanRecord({ ...draft, id: crypto.randomUUID(), name: element('gesture-name').value.trim(), note: element('gesture-note').value, createdAt: new Date().toISOString() }); }
+  try { record = cleanRecord({ ...draft, id: newId(), name: element('gesture-name').value.trim(), note: element('gesture-note').value, createdAt: new Date().toISOString() }); }
   catch (error) { message(`不能保存：${error.message}`, true); return; }
-  if (!persist([record, ...records])) return;
+  if (!await persist([record, ...records])) return;
   selectedId = record.id; draft = null; element('gesture-ack').checked = false;
   message(`已保存“${record.name}”，未写入设备，尚未验证回放。`); renderCapture(); renderLibrary();
 });
@@ -244,17 +252,17 @@ element('gesture-review').addEventListener('click', () => {
 window.addEventListener('control-ui-change', () => { updateExecutionButtons(); renderCapture(); });
 for (const id of ['gesture-search', 'gesture-filter-side']) element(id).addEventListener('input', renderLibrary);
 element('gesture-edit-cancel').addEventListener('click', () => element('gesture-edit-dialog').close());
-element('gesture-edit-form').addEventListener('submit', event => {
+element('gesture-edit-form').addEventListener('submit', async event => {
   event.preventDefault();
   const name = element('gesture-edit-name').value.trim();
   if (!name) return;
-  if (persist(records.map(record => record.id === editingId ? { ...record, name, note: element('gesture-edit-note').value } : record))) {
+  if (await persist(records.map(record => record.id === editingId ? { ...record, name, note: element('gesture-edit-note').value } : record))) {
     element('gesture-edit-dialog').close(); message('手势信息已更新，原始姿态未更改。');
   }
 });
 element('gesture-delete-cancel').addEventListener('click', () => element('gesture-delete-dialog').close());
-element('gesture-delete-confirm').addEventListener('click', () => {
-  if (persist(records.filter(record => record.id !== deletingId))) { element('gesture-delete-dialog').close(); message('手势已删除。'); }
+element('gesture-delete-confirm').addEventListener('click', async () => {
+  if (await persist(records.filter(record => record.id !== deletingId))) { element('gesture-delete-dialog').close(); message('手势已删除。'); }
 });
 element('gesture-export').addEventListener('click', () => {
   const url = URL.createObjectURL(new Blob([serialize(records)], { type: 'application/json' }));
@@ -269,11 +277,20 @@ element('gesture-import-file').addEventListener('change', async event => {
     const incoming = parseLibrary(await file.text());
     const existing = new Set(records.map(record => record.id));
     const additions = incoming.filter(record => !existing.has(record.id));
-    if (persist([...additions, ...records])) message(`已导入 ${additions.length} 条；同 ID 的本机记录保持不变，全部仍为未验证回放。`);
+    if (await persist([...additions, ...records])) message(`已导入 ${additions.length} 条到共享库；同 ID 的已有记录保持不变，全部仍为未验证回放。`);
   } catch (error) { message(`导入失败，原有记录未更改：${error.message}`, true); }
   finally { event.target.value = ''; }
 });
-window.addEventListener('storage', event => { if (event.key === storageKey || event.key === null) { load(); renderLibrary(); window.dispatchEvent(new Event('gesture-library-change')); } });
+window.addEventListener('shared-library-change', event => {
+  if (!loaded || !event.detail.changed.includes('gestures')) return;
+  if (event.detail.source === 'remote' && (element('gesture-edit-dialog').open || element('gesture-delete-dialog').open)) {
+    storageHealthy = false; message('手势已在其他页面变化，编辑内容保留；请刷新后重新核对再保存。', true); renderCapture(); return;
+  }
+  try { records = parseLibrary(JSON.stringify(getLibrary().gestures)); renderLibrary(); window.dispatchEvent(new Event('gesture-library-change')); }
+  catch (error) { storageHealthy = false; message(error.message, true); renderCapture(); }
+});
+window.addEventListener('shared-library-error', event => { storageHealthy = false; message(`共享库同步失败，请刷新后再保存：${event.detail}`, true); renderCapture(); });
 window.addEventListener('hashchange', () => selectTab(tabFromHash()));
 selectTab(tabFromHash());
-load(); renderLibrary(); renderCapture();
+export const gesturesReady = load();
+renderLibrary(); renderCapture();

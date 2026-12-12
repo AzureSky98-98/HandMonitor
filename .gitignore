@@ -1,6 +1,8 @@
 **/bin/
 **/obj/
 **/logs/
+**/data/*
+!src/HandMonitor/data/library.json
 **/config/*.local.json
 **/config/*.tmp
 **/config/*.invalid-*

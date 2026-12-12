@@ -1,15 +1,28 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { mkdir } from 'node:fs/promises';
+import { join, resolve, extname } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
+const root = fileURLToPath(new URL('../wwwroot/', import.meta.url));
+const staticServer = createServer(async (request, response) => {
+  try {
+    const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+    const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
+    if (!path.startsWith(root) || pathname.startsWith('/api/')) { response.writeHead(404); response.end(); return; }
+    response.setHeader('Content-Type', ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.jpg': 'image/jpeg' })[extname(path)] || 'application/octet-stream');
+    response.end(await readFile(path));
+  } catch { response.writeHead(404); response.end(); }
+});
+await new Promise(resolve => staticServer.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined), headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1050 } });
 const page = await context.newPage();
 page.setDefaultTimeout(10000);
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
-const base = process.env.HAND_MONITOR_URL || 'http://127.0.0.1:8765';
+const base = process.env.HAND_MONITOR_URL || `http://127.0.0.1:${staticServer.address().port}`;
 const state = { token: 'mock-only', locked: false, connected: true, reached: true, fail: false, delayPreview: false, delayExecute: false };
 let previewRelease;
 let executeRelease;
@@ -43,8 +56,35 @@ const storedPose = (id, side, name, values) => ({ id, side, name, note: '', crea
 })) });
 const poses = [storedPose('open-right', 'right', '右手张开测试', [900, 800, 700, 600, 500, 400]),
   storedPose('close-left', 'left', '左手收拢测试', [100, 200, 300, 400, 500, 600])];
+let shared = { storeId: 'mock-shared-store', revision: 0, gestures: { schema: 'rh56-gestures', version: 1, records: [] }, tasks: { version: 2, tasks: [] }, migrations: [] };
+let libraryOffline = false;
+let rejectNextSave = false;
+async function libraryRoute(route) {
+  const path = new URL(route.request().url()).pathname;
+  if (libraryOffline) return route.fulfill({ status: 503, json: { error: '模拟共享库不可用' } });
+  if (path.endsWith('/migrate')) {
+    const body = route.request().postDataJSON();
+    if (!shared.migrations.includes(body.id)) {
+      for (const record of body.gestures.records) if (!shared.gestures.records.some(item => item.id === record.id)) shared.gestures.records.push(record);
+      for (const task of body.tasks.tasks) if (!shared.tasks.tasks.some(item => item.id === task.id)) shared.tasks.tasks.push(task);
+      shared.migrations.push(body.id); shared.revision++;
+    }
+  } else if (path.endsWith('/save')) {
+    const body = route.request().postDataJSON();
+    if (rejectNextSave || body.revision !== shared.revision) {
+      rejectNextSave = false;
+      return route.fulfill({ status: 409, json: { error: '共享库已被另一页面修改，请刷新后再保存' } });
+    }
+    shared[body.kind] = body.data; shared.revision++;
+  }
+  return route.fulfill({ json: structuredClone(shared) });
+}
+await context.route('**/api/library**', libraryRoute);
 await context.addInitScript(({ poses }) => {
   if (!localStorage.getItem('rh56-gesture-library-v1')) localStorage.setItem('rh56-gesture-library-v1', JSON.stringify({ schema: 'rh56-gestures', version: 1, records: poses }));
+  if (!localStorage.getItem('rh56-task-library-v1')) localStorage.setItem('rh56-task-library-v1', JSON.stringify({ version: 1, tasks: [
+    { id: 'migrated-task', name: '迁移测试任务', nodes: [{ id: 'migrated-node', kind: 'gesture', gestureId: 'open-right' }] }
+  ] }));
 }, { poses });
 await context.route('**/api/state', route => route.fulfill({ json: {
   feedbackReadOnly: true, controlToken: state.token, control: { busy: false, locked: state.locked, reason: state.locked ? '实际受力超过当前力限标度' : null },
@@ -91,6 +131,16 @@ async function reset() {
 try {
   await page.goto(`${base}/#gestures`);
   await page.locator('[aria-label="执行 右手张开测试"]').waitFor();
+  assert.equal(shared.gestures.records.length, 2); assert.equal(shared.tasks.tasks[0].id, 'migrated-task');
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-task-library-v1')).version), 1);
+  console.log('PASS old gesture/task libraries migrate together and local backups remain unchanged');
+  if (process.env.HAND_LIBRARY_ONLY === '1') {
+    shared.tasks.tasks.push({ id: 'shared-test', name: '双手任务测试', mode: 'parallel', nodes: [
+      { id: 'shared-right', kind: 'gesture', gestureId: 'open-right', side: 'right' },
+      { id: 'shared-left', kind: 'gesture', gestureId: 'close-left', side: 'left' }
+    ] });
+    shared.revision++;
+  } else {
   assert.equal(await page.locator('[aria-label="执行 右手张开测试"]').isDisabled(), true);
   await page.waitForFunction(() => document.querySelector('#gesture-execution-status').textContent.includes('调试模式未开启'));
   state.locked = true;
@@ -127,6 +177,7 @@ try {
   await page.locator('[aria-label="后移右手节点 1"]').click();
   assert.match(await page.locator('#task-nodes-right .task-node-content strong').first().textContent(), /右手/);
   await page.locator('#task-name').fill('双手任务测试'); await page.locator('#task-save').click();
+  await page.waitForFunction(() => document.querySelector('#task-save-state').textContent === '已保存');
   assert.equal(await page.locator('#task-save-state').textContent(), '已保存');
   await page.reload(); await page.locator('#task-select').selectOption({ label: '双手任务测试' });
   assert.equal(await page.locator('.task-node').count(), 3); assert.equal(await page.locator('#control-debug-mode').isChecked(), false);
@@ -235,22 +286,64 @@ try {
   console.log('PASS one lane failure cancels both futures without releasing busy before peer completion');
 
   await reset();
-  const saved = await page.evaluate(() => localStorage.getItem('rh56-task-library-v1'));
-  await page.evaluate(() => {
+  const saved = structuredClone(shared.tasks);
+  {
     const old = { id: 'legacy', name: '旧任务', nodes: [
       { id: 'legacy-right', kind: 'gesture', gestureId: 'open-right' }, { id: 'legacy-wait', kind: 'wait', seconds: 0.1 },
       { id: 'legacy-left', kind: 'gesture', gestureId: 'close-left' }
     ] };
-    localStorage.setItem('rh56-task-library-v1', JSON.stringify({ version: 1, tasks: [old] }));
-  });
+    shared.tasks = { version: 1, tasks: [old] }; shared.revision++;
+  }
   await page.reload(); await page.locator('#task-select').selectOption('legacy');
   assert.equal(await page.locator('#task-mode').inputValue(), 'serial');
   assert.equal(await page.locator('#task-nodes-right .task-node').count(), 2);
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-task-library-v1')).version), 1, 'Migration must not overwrite on load');
   await page.locator('#control-debug-mode').check(); requests.length = 0; await ready('#task-run'); await page.locator('#task-run').click(); await waitRequests(2);
   assert.deepEqual(previews().map(request => request.body.side), ['right', 'left']);
-  await page.evaluate(saved => localStorage.setItem('rh56-task-library-v1', saved), saved);
+  shared.tasks = saved; shared.revision++;
   console.log('PASS legacy tasks retain serial order and original storage until explicitly saved');
+  }
+
+  await reset();
+  const otherContext = await browser.newContext();
+  try {
+    await otherContext.addInitScript(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined }));
+    await otherContext.route('**/api/**', route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.startsWith('/api/library')) return libraryRoute(route);
+      if (path === '/api/state') return route.fulfill({ json: { feedbackReadOnly: true, controlToken: state.token, control: { busy: false, locked: false }, hands: [] } });
+      throw new Error(`Second client must not access devices: ${path}`);
+    });
+    const other = await otherContext.newPage();
+    other.on('pageerror', error => errors.push(error.message));
+    await other.goto(`${base.replace('127.0.0.1', 'localhost')}/#tasks`);
+    await other.locator('#task-select').selectOption({ label: '双手任务测试' });
+    assert.equal(await other.locator('.task-node').count(), shared.tasks.tasks.find(task => task.name === '双手任务测试').nodes.length);
+    assert.equal(await other.evaluate(() => localStorage.getItem('rh56-gesture-library-v1')), null);
+    await other.locator('#task-new').click(); await other.locator('#task-add-wait').click();
+    await other.locator('#task-name').fill('跨地址任务'); await other.locator('#task-save').click();
+    await other.waitForFunction(() => document.querySelector('#task-save-state').textContent === '已保存');
+    await page.bringToFront();
+    await page.waitForFunction(() => [...document.querySelector('#task-select').options].some(option => option.text === '跨地址任务'));
+    assert.ok(shared.tasks.tasks.find(task => task.name === '跨地址任务').nodes[0].id);
+    await other.locator('#tab-gestures').click(); await other.locator('[aria-label="编辑 右手张开测试"]').click();
+    await other.locator('#gesture-edit-note').fill('跨地址备注'); await other.locator('#gesture-edit-form button[type=submit]').click();
+    await other.waitForFunction(() => !document.querySelector('#gesture-edit-dialog').open);
+    await page.bringToFront(); await page.locator('#tab-gestures').click();
+    await page.getByRole('cell', { name: '跨地址备注', exact: true }).waitFor();
+    assert.equal(executions().length, 0);
+    console.log('PASS independent origins share tasks/gestures and live updates; LAN-compatible IDs; no local library or device writes');
+  } finally { await otherContext.close(); }
+  await reset();
+  const serverName = shared.tasks.tasks.find(task => task.name === '双手任务测试').name;
+  await page.locator('#task-name').fill('冲突草稿'); rejectNextSave = true; await page.locator('#task-save').click();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('草稿保留'));
+  assert.equal(await page.locator('#task-name').inputValue(), '冲突草稿');
+  assert.ok(shared.tasks.tasks.some(task => task.name === serverName));
+  await page.evaluate(() => { window.onbeforeunload = null; });
+  page.once('dialog', dialog => dialog.accept());
+  await reset();
+  console.log('PASS revision conflict preserves draft and existing shared data');
 
   await reset();
   await page.locator('#tab-connections').click(); await ready('#connection-test');
@@ -287,10 +380,21 @@ try {
   const gestureStorage = await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-gesture-library-v1')));
   assert.equal(gestureStorage.records.length, 2);
   await page.locator('[aria-label="删除 右手张开测试"]').click(); await page.locator('#gesture-delete-confirm').click();
+  await page.waitForFunction(() => !document.querySelector('#gesture-delete-dialog').open);
+  await page.reload();
+  await page.locator('#tab-tasks').click(); await page.locator('#task-select').selectOption({ label: '双手任务测试' });
   await page.locator('#tab-tasks').click();
   assert.match(await page.locator('#task-nodes-right .task-node-content strong').first().textContent(), /缺失/);
   assert.equal(await page.locator('#task-run').isDisabled(), true);
+  assert.equal(shared.gestures.records.some(record => record.id === 'open-right'), false, 'Legacy migration must not resurrect a deleted record');
+  libraryOffline = true; await page.reload();
+  await page.waitForFunction(() => document.querySelector('#task-message').textContent.includes('模拟共享库不可用'));
+  assert.equal(await page.locator('#task-save').isDisabled(), true);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('rh56-gesture-library-v1')).records.length), 2);
+  console.log('PASS deleted records stay deleted after reload; unavailable server never overwrites legacy backups');
   assert.deepEqual(errors, []);
   console.log(`PASS six tabs, 390/1440 layouts, missing gesture blocks run; screenshots: ${screenshots}`);
   console.log('ALL PASS. All control requests intercepted; isolated browser storage discarded.');
-} finally { await context.close(); await browser.close(); }
+} catch (error) {
+  console.log(`FAIL: ${error.stack}`); process.exitCode = 1;
+} finally { await context.close(); await browser.close(); await new Promise(resolve => staticServer.close(resolve)); }
